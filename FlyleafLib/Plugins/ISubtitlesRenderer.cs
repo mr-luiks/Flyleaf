@@ -51,9 +51,9 @@ public readonly record struct SubtitlesRenderRequest(long Timestamp, int Width, 
 
 /// <summary>Default appearance for subtitles converted from SubRip, with sizes relative to a 1920-DIP-wide view.</summary>
 public sealed record SubtitlesRenderStyle(string FontFamily, double FontSize, bool Bold, bool Italic,
-    Color Fill, Color Outline, double OutlineThickness, double BottomOffset, bool WithinVideo)
+    Color Fill, Color Outline, double OutlineThickness, double BottomOffset, bool WithinVideo, bool BackgroundBoxEnabled, double BackgroundPadding, Color BackgroundColor, bool ShadowEnabled, Color ShadowColor, double ShadowOpacity, double ShadowOffset)
 {
-    public static SubtitlesRenderStyle Default { get; } = new("Segoe UI", 48, true, false, Color.White, Color.Black, 1, 48, true);
+    public static SubtitlesRenderStyle Default { get; } = new("Segoe UI", 48, true, false, Color.White, Color.Black, 1, 48, true, false, 0, Color.Black, true, Color.Black, 0.7, 2);
 
     /// <summary>Physical pixels per DIP on the playback surface.</summary>
     public double PixelsPerDip { get; init; } = 1;

@@ -157,6 +157,13 @@ internal sealed unsafe class LibAssSession : ISubtitlesRenderSession
             fontCellHeight = typeface.TryGetGlyphTypeface(out var glyph) && glyph.Height > 0 ? glyph.Height : 1;
             defaultFont = font;
         }
+        bool box = style.BackgroundBoxEnabled;
+        double shadowDepth = style.ShadowEnabled
+            ? style.ShadowOffset * scale
+            : 0;
+        double outline = box
+            ? style.BackgroundPadding * scale
+            : style.OutlineThickness * scale;
         string[] fields =
         [
             $"Default.FontName={family}",
@@ -164,10 +171,12 @@ internal sealed unsafe class LibAssSession : ISubtitlesRenderSession
             $"Default.Bold={(style.Bold ? 1 : 0)}",
             $"Default.Italic={(style.Italic ? 1 : 0)}",
             $"Default.PrimaryColour={FormatColor(style.Fill)}",
-            $"Default.OutlineColour={FormatColor(style.Outline)}",
-            FormattableString.Invariant($"Default.Outline={style.OutlineThickness * scale:0.###}"),
+            $"Default.BorderStyle={(box ? 3 : 1)}",
+            $"Default.OutlineColour={(box ? FormatColor(style.BackgroundColor) : FormatColor(style.Outline))}",
+            FormattableString.Invariant($"Default.Outline={outline:0.###}"),
+            $"Default.BackColour={FormatColorWithOpacity(style.ShadowColor, style.ShadowOpacity)}",
+            FormattableString.Invariant($"Default.Shadow={shadowDepth:0.###}"),
             "Default.MarginV=0",
-            "Default.Shadow=0"
         ];
         Span<nint> pointers = stackalloc nint[fields.Length + 1];
         pointers.Clear();
@@ -187,6 +196,12 @@ internal sealed unsafe class LibAssSession : ISubtitlesRenderSession
     }
 
     static string FormatColor(Color color) => $"&H{255 - color.A:X2}{color.B:X2}{color.G:X2}{color.R:X2}";
+
+    static string FormatColorWithOpacity(Color c, double opacity)
+    {
+        int alpha = (int)Math.Round((1.0 - Math.Clamp(opacity, 0, 1)) * 255);
+        return $"&H{alpha:X2}{c.B:X2}{c.G:X2}{c.R:X2}";
+    }
 
     static int ReadPlayResY(ReadOnlySpan<byte> header)
     {
