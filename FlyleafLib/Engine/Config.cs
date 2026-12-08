@@ -549,6 +549,14 @@ public class Config : NotifyPropertyChanged
         /// <summary>Video presentation sync interval. Zero disables vertical synchronization.</summary>
         public uint             VSync                   { get; set; } = 1;
 
+        /// <summary>Flyleaf VP upscaling for RGB and progressive 4:2:0 and 4:2:2 chroma.</summary>
+        public VideoUpscalingFilter UpscalingFilter     { get => upscalingFilter; set { if (Set(ref upscalingFilter, value)) player?.Renderer?.VPRequest(VPRequestType.Viewport); } }
+        VideoUpscalingFilter upscalingFilter = VideoUpscalingFilter.Bilinear;
+
+        /// <summary>Flyleaf VP downscaling for supported RGB, luma and chroma planes. Defaults to bilinear filtering.</summary>
+        public VideoDownscalingFilter DownscalingFilter { get => downscalingFilter; set { if (Set(ref downscalingFilter, value)) player?.Renderer?.VPRequest(VPRequestType.Viewport); } }
+        VideoDownscalingFilter downscalingFilter = VideoDownscalingFilter.Bilinear;
+
         /// <summary>Color used to clear the renderer and fill areas outside the video.</summary>
         public System.Windows.Media.Color
                                 BackColor               { get => VorticeToWPFColor(flBackColor);  set { if (Set(ref flBackColor, WPFToVorticeColor(value))) { d3BackColor = WPFToVideoColor(value); player?.Renderer?.VPRequest(VPRequestType.BackColor); } } }

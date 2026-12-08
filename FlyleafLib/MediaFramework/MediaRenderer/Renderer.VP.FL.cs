@@ -1,5 +1,6 @@
 ﻿using System.Diagnostics;
 using System.Numerics;
+using System.Runtime.CompilerServices;
 
 using Vortice.Direct3D;
 using Vortice.Direct3D11;
@@ -40,7 +41,11 @@ public unsafe partial class Renderer
     bool            vflip;
 
     ID3D11Buffer    panoBuffer;
-    PanoBufferType  panoData  = new() { PanoParams = new(0, 0, 0.5f, 90f), AspectRatio = 1.778f };
+    PanoBufferType  panoData;
+    Vector4         dualFisheyeSource;
+    float           dualFisheyeLensAspect;
+    VideoProjection activeProjection;
+    float           boundProjectionAspect;
 
     ID3D11ShaderResourceView
                     iccSrv;
@@ -97,8 +102,8 @@ public unsafe partial class Renderer
                 SourceBlend           = Blend.SourceAlpha,
                 DestinationBlend      = Blend.InverseSourceAlpha,
                 BlendOperation        = BlendOperation.Add,
-                SourceBlendAlpha      = Blend.Zero,
-                DestinationBlendAlpha = Blend.Zero,
+                SourceBlendAlpha      = Blend.One,
+                DestinationBlendAlpha = Blend.InverseSourceAlpha,
                 BlendOperationAlpha   = BlendOperation.Add,
                 RenderTargetWriteMask = ColorWriteEnable.All
             }
@@ -122,7 +127,19 @@ public unsafe partial class Renderer
 
         public float Saturation;    //  0.0  to 2.0     (1.0 default)
         public float UVOffset;
-        Vector2 pad;
+        public Vector2 ChromaOffset;
+        public Vector2 ChromaScale;
+        public Vector2 ChromaMin;
+        public Vector2 ChromaMax;
+        public Vector2 ChromaTexel;
+        public Vector4 ChromaField;
+        public Vector4 PackScale;
+        public Vector4 VideoBounds;
+        public Vector4 Scale;
+        public Vector4 ChromaViewBounds;
+        public Vector2 VideoTexel;
+        public int CubicUpscaling;
+        public int Padding;
 
         public PSBufferType()
         {
@@ -130,6 +147,9 @@ public unsafe partial class Renderer
             Contrast   = 1;
             Hue        = 0;
             Saturation = 1;
+            VideoBounds= new(0, 0, 1, 1);
+            Scale      = Vector4.One;
+            Padding    = 0;
         }
     }
 
@@ -206,10 +226,31 @@ public unsafe partial class Renderer
 
     struct PanoBufferType
     {
-        public Vector4 PanoParams;  // yaw degrees, pitch degrees, zoom, fov degrees
-        public float AspectRatio;
-        Vector3 pad;
+        public Vector4 View;          // horizontal view slope, aspect correction, yaw radians, inverse lens half-FOV
+        public Vector4 Rotation;      // cosine and sine of yaw, cosine and sine of pitch
         public Vector4 SourceRegion;
+        public Vector4 FisheyeCircle; // center and radii in the visible source
+        public QuadBufferViews Quad;
+        public LensBufferType LeftLens, RightLens;
+    }
+
+    [InlineArray(4)]
+    struct QuadBufferViews
+    {
+        QuadBufferView view;
+    }
+
+    struct QuadBufferView
+    {
+        public Vector4 View;      // sphere slope, or panorama angle center, angle span, radial center and depth
+        public Vector4 Rotation;  // azimuth and pitch rotation for a sphere tile
+    }
+
+    struct LensBufferType
+    {
+        public Vector4 Circle;
+        public Vector4 Limits;   // inverse half-FOV, cosine of half-FOV, cropped lens boundaries in texture UVs
+        public Vector4 Right, Down, Forward;
     }
 
     void FLInit()
@@ -250,7 +291,7 @@ public unsafe partial class Renderer
         vsSimple        = device.CreateVertexShader(ShaderCompiler.VSSimpleBlob);
         rsStateHVFlip   = device.CreateRasterizerState(new(CullMode.None, FillMode.Solid));
         
-        // TBR: Currently Bitmap Subs only (possible ChildRenderer too - might separate them or create separate PS for it)
+        // Subtitle RGB has straight alpha and the swap chain is premultiplied.
         blendStateAlpha = device.CreateBlendState(blendDesc);
         psShader["rgba"]= ShaderCompiler.CompilePS(device, "rgba", "color = float4(Texture1.Sample(Sampler, input.Texture).rgba);");
         SetupHdrSubtitles();
@@ -276,20 +317,88 @@ public unsafe partial class Renderer
 
     void FLSetViewport()
     {
+        FLConfigureScaling();
         SetViewport(ControlWidth, ControlHeight);
         context.RSSetViewport(Viewport);
 
-        // Update pano aspectRatio when viewport changes
-        if (Pano360._enabled)
+        var scale = FLApplyDownscalingFilter(FLGetScaling(Viewport));
+        var cubicUpscaling = FLCubicUpscaling;
+        if (psData.Scale != scale || psData.CubicUpscaling != cubicUpscaling)
+        {
+            psData.Scale = scale;
+            psData.CubicUpscaling = cubicUpscaling;
+            vpRequests |= VPRequestType.UpdatePS;
+        }
+
+        if (activeProjection != VideoProjection.None)
             vpRequests |= VPRequestType.UpdatePano;
     }
+
+    bool FLCanScaleChroma => (psCase is PSCase.HW or PSCase.YUVSemiPlanar or PSCase.YUVPlanar) &&
+        (scfg.PixelFormatDesc->log2_chroma_w, scfg.PixelFormatDesc->log2_chroma_h) is (1, 1) or (1, 0) or (0, 0);
+
+    Vector2 scalingSourceSize, scalingChromaSize;
+    bool scalingSwapAxes, scalingChromaDownscaleOnly;
+
+    int FLCubicUpscaling => scalingSourceSize.X > 0 && ucfg.UpscalingFilter == VideoUpscalingFilter.CatmullRom ? 1 : 0;
+
+    void FLConfigureScaling()
+    {
+        if (snapshot != null)
+            snapshot.Scale = null;
+
+        scalingSourceSize = scalingChromaSize = Vector2.Zero;
+        // TODO: Validate Dolby Vision area downscaling against a linear-light reference after reshaping.
+        // Start with Profiles 5 and 8. Verify base and enhancement layer alignment separately for FEL.
+        if (rotation % 90 != 0 || VideoProcessor != VideoProcessors.Flyleaf || activeProjection != VideoProjection.None || isDovi ||
+            splitFrameAlphaPosition != SplitFrameAlphaPosition.None ||
+            scfg.FieldOrder != VideoFrameFormat.Progressive || psCase == PSCase.YUVPacked)
+            return;
+
+        scalingSwapAxes = rotation is 90 or 270;
+        scalingSourceSize = new(VisibleWidth, VisibleHeight);
+        scalingChromaDownscaleOnly = false;
+        if (FLCanScaleChroma)
+        {
+            int shiftX = scfg.PixelFormatDesc->log2_chroma_w;
+            int shiftY = scfg.PixelFormatDesc->log2_chroma_h;
+            scalingChromaSize = scalingSourceSize / new Vector2(1u << shiftX, 1u << shiftY);
+            scalingChromaDownscaleOnly = shiftX == 0 && shiftY == 0;
+        }
+    }
+
+    Vector4 FLGetScaling(Viewport view)
+    {
+        if (scalingSourceSize.X <= 0 || view.Width <= 0 || view.Height <= 0)
+            return Vector4.One;
+
+        var output = scalingSwapAxes ? new Vector2(view.Height, view.Width) : new Vector2(view.Width, view.Height);
+        var full = scalingSourceSize / output;
+        var chroma = scalingChromaSize.X > 0 ? scalingChromaSize / output : Vector2.One;
+        if (scalingChromaDownscaleOnly)
+            chroma = Vector2.Max(chroma, Vector2.One);
+
+        // On this pixel grid a 2x2 area average is one bilinear read. Chroma has its own grid,
+        // and straight-alpha RGB needs per-texel premultiplication even at an exact 2x reduction.
+        if (rotation == 0 && scalingSourceSize == output * 2 &&
+            view.X == MathF.Floor(view.X) && view.Y == MathF.Floor(view.Y) &&
+            (scfg.ColorType != ColorType.RGB || scfg.PixelFormatDesc->nb_components < 4))
+            full = Vector2.One;
+
+        // The area filter covers at most eight source texels per axis.
+        return Vector4.Min(new(full.X, full.Y, chroma.X, chroma.Y), new Vector4(8.0f));
+    }
+
+    Vector4 FLApplyDownscalingFilter(Vector4 scale)
+        => ucfg.DownscalingFilter == VideoDownscalingFilter.Bilinear ? Vector4.Min(scale, Vector4.One) : scale;
+
     void FLSetRotationFlip()
     {
         SetRotation();
 
         vsData.Matrix = Matrix4x4.CreateFromYawPitchRoll(0.0f, 0.0f, (float) (Math.PI / 180 * rotation));
 
-        vflip = userVFlip ^ scfg.VFlip;
+        vflip = userVFlip ^ (VideoProcessor != VideoProcessors.SwsScale && scfg.VFlip);
 
         if (userHFlip || vflip)
         {
@@ -320,6 +429,17 @@ public unsafe partial class Renderer
             sourceCrop   = scfg.Crop;
         }
 
+        if (activeProjection is VideoProjection.DualFisheye or VideoProjection.DualFisheyePanorama)
+        {
+            // Lens calibration uses the source picture before the user crop, excluding decoder padding.
+            dualFisheyeSource = new(sourceCrop.Left / (float)sourceWidth, sourceCrop.Top / (float)sourceHeight,
+                (sourceWidth - sourceCrop.Right) / (float)sourceWidth, (sourceHeight - sourceCrop.Bottom) / (float)sourceHeight);
+            dualFisheyeLensAspect = (sourceWidth - sourceCrop.Width) * 0.5f * scfg.SAR.Num /
+                ((sourceHeight - sourceCrop.Height) * (float)scfg.SAR.Den);
+            if (!float.IsFinite(dualFisheyeLensAspect) || dualFisheyeLensAspect <= 0)
+                dualFisheyeLensAspect = 1;
+        }
+
         crop = sourceCrop + userCrop;
         VisibleWidth  = sourceWidth  - crop.Width;
         VisibleHeight = sourceHeight - crop.Height;
@@ -333,18 +453,51 @@ public unsafe partial class Renderer
         };
 
         var alphaPos = splitFrameAlphaPosition;
+        psData.VideoTexel = new(1.0f / sourceWidth, 1.0f / sourceHeight);
+        var halfTexel = psData.VideoTexel * 0.5f;
 
         if (alphaPos != SplitFrameAlphaPosition.None)
         {
+            bool split = psCase is PSCase.HW or PSCase.YUVSemiPlanar ||
+                (psCase == PSCase.YUVPlanar && scfg.PixelPlanes < 4) ||
+                (psCase == PSCase.SwsScale && scfg.ColorType == ColorType.YUV && scfg.PixelPlanes < 4);
             if (alphaPos is SplitFrameAlphaPosition.Left or SplitFrameAlphaPosition.Right)
+            {
                 VisibleWidth /= 2;
+                if (split)
+                    halfTexel.X *= 2;
+            }
             else
+            {
                 VisibleHeight /= 2;
+                if (split)
+                    halfTexel.Y *= 2;
+            }
+        }
+
+        // Keep the vertex crop at pixel boundaries and the filter inside the visible texel centers.
+        var first = new Vector2(vsData.Crop.X, vsData.Crop.Y);
+        var last = new Vector2(vsData.Crop.Z, vsData.Crop.W);
+        halfTexel = Vector2.Min(halfTexel, (last - first) * 0.5f);
+        first += halfTexel;
+        last -= halfTexel;
+        psData.VideoBounds = new(first.X, first.Y, last.X, last.Y);
+
+        if (FLCanScaleChroma)
+        {
+            int shiftX = scfg.PixelFormatDesc->log2_chroma_w;
+            int shiftY = scfg.PixelFormatDesc->log2_chroma_h;
+            // Odd crop edges can cut through a chroma texel. Keep the samples that cover the visible luma.
+            var chromaFirst = (new Vector2(crop.Left >> shiftX, crop.Top >> shiftY) + new Vector2(0.5f)) * psData.ChromaTexel;
+            var chromaLast = (new Vector2(ChromaPlaneSize(sourceWidth - crop.Right, shiftX),
+                                          ChromaPlaneSize(sourceHeight - crop.Bottom, shiftY)) - new Vector2(0.5f)) * psData.ChromaTexel;
+            chromaLast = Vector2.Max(chromaFirst, chromaLast);
+            psData.ChromaViewBounds = new(chromaFirst.X, chromaFirst.Y, chromaLast.X, chromaLast.Y);
         }
 
         SetVisibleSizeAndRatioHelper();
 
-        vpRequests |= VPRequestType.Viewport | VPRequestType.UpdateVS;
+        vpRequests |= VPRequestType.Viewport | VPRequestType.UpdateVS | VPRequestType.UpdatePS;
     }
 
     internal void FLUpdateTargetNitsConfig(bool hdr)
@@ -409,16 +562,106 @@ public unsafe partial class Renderer
         TargetDynamicRange = $"{(hdrSwapchain ? "HDR" : "SDR")} ({hdrData.TargetMinNits:F2}/{hdrData.TargetPeakNits:F0})";
         RaiseUI(nameof(TargetDynamicRange));
     }
-    void FLSetPano360() => FLSetPano360(Viewport.Width, Viewport.Height);
-    void FLSetPano360(float width, float height)
+    void FLSetPano360()
     {
+        if (activeProjection == VideoProjection.None)
+            return;
+
+        const double degreesToRadians = Math.PI / 180;
         var pano = Pano360;
-        panoData.PanoParams = new((float)pano._yaw, (float)pano._pitch, (float)pano._zoom, (float)pano._fov);
+        var group = pano.GetView(activeProjection);
+        double yaw = group.Yaw * degreesToRadians;
+        double lensHalfFov = pano.FisheyeFov / 2;
+        var (sinYaw, cosYaw) = Math.SinCos(yaw);
+        var (sinPitch, cosPitch) = Math.SinCos(group.Pitch * degreesToRadians);
+        float scaleX = (float)group.HorizontalSlope;
+        float radius = (float)pano.FisheyeRadius * 0.5f;
+        float sourceRatio = keepRatio > 0 ? (float)keepRatio : 1;
+
+        panoData.View = new(scaleX, ProjectionAspectScale(Viewport.Width, Viewport.Height), (float)yaw,
+            (float)(1 / (lensHalfFov * degreesToRadians)));
+        panoData.Rotation = new((float)cosYaw, (float)sinYaw, (float)cosPitch, (float)sinPitch);
+        panoData.FisheyeCircle = new((float)pano.FisheyeCenterX, (float)pano.FisheyeCenterY,
+            radius * Math.Min(1, 1 / sourceRatio), radius * Math.Min(1, sourceRatio));
+        panoData.SourceRegion = vsData.Crop;
+        if (activeProjection is VideoProjection.FisheyeQuad or VideoProjection.FisheyeQuadPanorama)
+        {
+            for (int tile = 0; tile < 4; tile++)
+            {
+                var view = pano.GetQuadView(activeProjection, tile);
+                double heading = (tile * 90 + group.Yaw + view.Yaw) * degreesToRadians;
+                if (activeProjection == VideoProjection.FisheyeQuadPanorama)
+                {
+                    // Pan shifts the unwrap horizontally; tile order follows the original 90-degree sectors.
+                    panoData.Quad[tile].View = new((float)(Math.PI + tile * Math.PI / 2 - yaw - view.Yaw * degreesToRadians),
+                        (float)(Math.PI / (2 * view.Zoom)), (float)Pano360Config.PanoramaCenter(view), (float)(1 / view.Zoom));
+                }
+                else
+                {
+                    var (sinAzimuth, cosAzimuth) = Math.SinCos(-heading);
+                    var (sinTilt, cosTilt) = Math.SinCos(pano.QuadPitch(group.Pitch, view) * degreesToRadians);
+                    panoData.Quad[tile].View = new((float)(scaleX / view.Zoom), 0, 0, 0);
+                    panoData.Quad[tile].Rotation = new((float)cosAzimuth, (float)sinAzimuth, (float)cosTilt, (float)sinTilt);
+                }
+            }
+        }
+        else if (activeProjection is VideoProjection.DualFisheye or VideoProjection.DualFisheyePanorama)
+        {
+            panoData.LeftLens = GetDualLens(pano.LeftLens, true);
+            panoData.RightLens = GetDualLens(pano.RightLens, false);
+        }
+        context.UpdateSubresource(panoData, panoBuffer);
+        boundProjectionAspect = panoData.View.Y;
+    }
+
+    LensBufferType GetDualLens(FisheyeLens lens, bool isLeft)
+    {
+        const double degrees = Math.PI / 180;
+        float radius = (float)lens.Radius * 0.5f;
+        var source = dualFisheyeSource;
+        float halfWidth = (source.Z - source.X) * 0.5f;
+        float left = isLeft ? source.X : source.X + halfWidth;
+        float height = source.W - source.Y;
+        double halfFov = lens.Fov * degrees * 0.5;
+        var matrix = Matrix4x4.CreateFromYawPitchRoll((float)(lens.Yaw * degrees), (float)(lens.Pitch * degrees), (float)(lens.Roll * degrees));
+        if (isLeft)
+            matrix = Matrix4x4.CreateScale(-1, 1, -1) * matrix;
+
+        return new()
+        {
+            Circle = new(left + (float)lens.CenterX * halfWidth, source.Y + (float)lens.CenterY * height,
+                radius * Math.Min(1, 1 / dualFisheyeLensAspect) * halfWidth, radius * Math.Min(1, dualFisheyeLensAspect) * height),
+            Limits = new((float)(1 / halfFov), (float)Math.Cos(halfFov),
+                Math.Max(left, vsData.Crop.X), Math.Min(left + halfWidth, vsData.Crop.Z)),
+            Right = new(matrix.M11, matrix.M21, matrix.M31, 0),
+            Down = new(matrix.M12, matrix.M22, matrix.M32, 0),
+            Forward = new(matrix.M13, matrix.M23, matrix.M33, 0)
+        };
+    }
+
+    float ProjectionAspectScale(float width, float height)
+    {
+        if (activeProjection is VideoProjection.FisheyePanorama or VideoProjection.FisheyeQuadPanorama or VideoProjection.DualFisheyePanorama)
+            return 1;
+
         float ratio = width > 0 && height > 0 ? width / height : 1.0f;
         // The camera's horizontal axis becomes vertical after an output quarter turn.
-        panoData.AspectRatio = rotation == 90 || rotation == 270 ? 1 / ratio : ratio;
-        panoData.SourceRegion = vsData.Crop;
-        context.UpdateSubresource(panoData, panoBuffer);
+        return rotation is 90 or 270 ? ratio : 1 / ratio;
+    }
+
+    void FLBindProjectionViewport(Viewport viewport)
+    {
+        if (activeProjection == VideoProjection.None)
+            return;
+
+        float aspect = ProjectionAspectScale(viewport.Width, viewport.Height);
+        if (aspect == boundProjectionAspect)
+            return;
+
+        var data = panoData;
+        data.View.Y = aspect;
+        context.UpdateSubresource(data, panoBuffer);
+        boundProjectionAspect = aspect;
     }
 
     void FLProcessRequests()
@@ -530,10 +773,30 @@ public unsafe partial class Renderer
         FLBindVideoFrame(frame, true);
         context.OMSetRenderTargets(rtv);
         context.RSSetViewport(view);
-        if (Pano360._enabled)
-            FLSetPano360(view.Width, view.Height);
+        try
+        {
+            FLBindProjectionViewport(view);
+            context.Draw(6, 0);
+        }
+        finally { FLBindProjectionViewport(Viewport); }
+    }
 
-        context.Draw(6, 0);
+    bool FLApplySnapshotScaling(Snapshot snapshot)
+    {
+        var scale = FLApplyDownscalingFilter(snapshot.Scale ??= FLGetScaling(snapshot.view));
+        // Standalone extractors can change the filter without a viewport request.
+        var cubicUpscaling = FLCubicUpscaling;
+        if (scale == psData.Scale && cubicUpscaling == psData.CubicUpscaling)
+            return false;
+
+        var snapshotData = psData;
+        snapshotData.Scale = scale;
+        snapshotData.CubicUpscaling = cubicUpscaling;
+        context.UpdateSubresource(snapshotData, psBuffer);
+        if (player == null)
+            psData = snapshotData;
+
+        return player != null;
     }
 
     void FLDispose()
@@ -556,7 +819,7 @@ public unsafe partial class Renderer
         foreach(var shader in psShader.Values)
             shader.Dispose();
         psShader.Clear();
-        psIdPrev = "f^";
+        psIdPrev = null;
         
         vsBuffer.       Dispose();
         psBuffer.       Dispose();
@@ -571,8 +834,6 @@ public unsafe partial class Renderer
         vsSimple.       Dispose();
         rsStateHVFlip.  Dispose();
         blendStateAlpha.Dispose();
-        hdrSubtitleBlend?.Dispose();
-        hdrSubtitleBlend = null;
         hdrSubtitleBuffer?.Dispose();
         hdrSubtitleBuffer = null;
         iccSrv.         Dispose();

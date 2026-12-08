@@ -8,7 +8,7 @@
 	<PackageIconUrl />
 	<RepositoryUrl></RepositoryUrl>
 	<Description>Media Player .NET Library for WinUI 3/WPF/WinForms (based on FFmpeg/DirectX)</Description>
-	<Version>3.12.5</Version>
+	<Version>3.12.7</Version>
 	<Authors>SuRGeoNix</Authors>
 	<Copyright>SuRGeoNix © 2026</Copyright>
 	<PackageLicenseExpression>LGPL-3.0-or-later</PackageLicenseExpression>
@@ -17,13 +17,15 @@
 	<IncludeSymbols>true</IncludeSymbols>
     <SymbolPackageFormat>snupkg</SymbolPackageFormat>
     <PackageReleaseNotes>
-		- Add per-track subtitle renderer selection with a built-in Basic text renderer as the fallback
-		- Fix timing for adjacent and overlapping subtitle cues and clear stale cues when playback changes
-		- Render multi-region bitmap and plugin subtitles with playback-bar avoidance and HDR reference-white mapping
-		- Discover matching subtitle sidecars and saved copies by movie or episode, and recognize filename language tags independently of language preferences
-
-		[Breaking Changes]
-		- Remove Player.Subtitles.Parser. Custom parsers now implement ISubtitlesTextRenderSession and return it from an ISubtitlesRenderer plugin
+		- Controls.Wpf: Add a reusable interactive zoom overview (FlyleafZoomOverview)
+		- FlyleafHost: Add ReplicaPlayer support for WPF, WinForms and WinUI
+		- FlyleafHost.Wpf: Add new projection gestures
+		- Player.IHostPlayer: Allow hosts to manage cursor visibility during fullscreen idle mode
+		- Renderer: Add secondary video outputs with independent zoom, pan and aspect ratio on a shared D3D11 device
+		- Renderer: Add GPU fisheye dewarping with sphere and panorama views for single-lens and side-by-side dual-lens video, independently navigable quad tiles for single-lens video, and saved view settings per projection
+		- Renderer: Apply DPI scaling to primary and replica WinUI swap chains
+		- Renderer: Refresh WinUI display and HDR settings when the host changes monitors, including across adapters
+		- Renderer: Fix swap-chain attachment and reference ownership when switching between WinUI and HWND hosts
 	</PackageReleaseNotes>
   </PropertyGroup>
 

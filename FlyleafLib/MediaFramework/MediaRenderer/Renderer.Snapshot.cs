@@ -53,10 +53,11 @@ public unsafe partial class Renderer
 
                     try
                     {
-                        D3Render(rFrame.VPIV, surface?.VPOV ?? snapshot.d3rtv, snapshot.d3view);
+                        D3Render(rFrame.VPIV, surface?.VPOV ?? snapshot.d3rtv,
+                                 surface?.Texture ?? snapshot.txt, surface?.RTV ?? snapshot.rtv, snapshot.d3view);
 
                         if (surface != null && !RunPostProcessor(surface, snapshot.rtv, snapshot.Width, snapshot.Height, snapshot.view, true))
-                            D3Render(rFrame.VPIV, snapshot.d3rtv, snapshot.d3view);
+                            D3Render(rFrame.VPIV, snapshot.d3rtv, snapshot.txt, snapshot.rtv, snapshot.d3view);
                     }
                     finally
                     {
@@ -66,6 +67,7 @@ public unsafe partial class Renderer
                 }
                 else
                 {
+                    bool restoreScaling = FLApplySnapshotScaling(snapshot);
                     try
                     {
                         FLRender(rFrame, surface?.RTV ?? snapshot.rtv, snapshot.view);
@@ -78,6 +80,8 @@ public unsafe partial class Renderer
                     }
                     finally
                     {
+                        if (restoreScaling)
+                            context.UpdateSubresource(psData, psBuffer);
                         context.RSSetViewport(Viewport);
                     }
                 }
@@ -93,16 +97,7 @@ public unsafe partial class Renderer
     {
         try
         {
-            if (width == 0 && height == 0)
-            {
-                width = VisibleWidth;
-                height = VisibleHeight;
-            }
-            else if (width != 0 && height == 0)
-                height = (uint)(width / curRatio);
-            else if (height != 0 && width == 0)
-                width = (uint)(height * curRatio);
-
+            (width, height) = GetSnapshotSize(width, height);
             var snapshot = GetSnapshot(width, height);
             var texture = GetTexture(snapshot);
             if (texture is null)
@@ -116,16 +111,7 @@ public unsafe partial class Renderer
     {
         try
         {
-            if (width == 0 && height == 0)
-            {
-                width = VisibleWidth;
-                height = VisibleHeight;
-            }
-            else if (width != 0 && height == 0)
-                height = (uint)(width / curRatio);
-            else if (height != 0 && width == 0)
-                width = (uint)(height * curRatio);
-
+            (width, height) = GetSnapshotSize(width, height);
             var snapshot = GetSnapshot(width, height);
             var texture = GetTexture(snapshot);
             if (texture is null)
@@ -135,27 +121,47 @@ public unsafe partial class Renderer
         catch { return null; }
     }
 
+    (uint Width, uint Height) GetSnapshotSize(uint width, uint height)
+    {
+        if (width == 0 && height == 0)
+        {
+            double panoramaRatio = PanoramaAspectRatio;
+            if (panoramaRatio <= 0)
+                return (VisibleWidth, VisibleHeight);
+
+            width = VisibleWidth;
+            height = width == 0 ? 0 : Math.Max(1, (uint)Math.Round(width / panoramaRatio));
+            return rotation is 90 or 270 ? (height, width) : (width, height);
+        }
+
+        if (width == 0)
+            width = (uint)(height * curRatio);
+        else if (height == 0)
+            height = (uint)(width / curRatio);
+
+        return (width, height);
+    }
+
     #region Bitmap Helpers
     public Bitmap GetBitmap(VideoFrame frame, uint width = 0, uint height = 0)
     {   // Extractor example (should be used separate from Player-OnScreen rendering)
         // TBR: Consider using pre-configured textures for better performance (possible caller's responsibility)
 
-        if (width == 0 && height == 0)
-        {
-            width  = VisibleWidth;
-            height = VisibleHeight;
-        }
-        else if (width != 0 && height == 0)
-            height = (uint)(width / curRatio);
-        else if (height != 0 && width == 0)
-            width  = (uint)(height * curRatio);
-
+        (width, height) = GetSnapshotSize(width, height);
         var snapshot = GetSnapshot(width, height);
 
         if (VideoProcessor == VideoProcessors.D3D11)
-            D3Render(frame.VPIV, snapshot.d3rtv, snapshot.d3view);
+            D3Render(frame.VPIV, snapshot.d3rtv, snapshot.txt, snapshot.rtv, snapshot.d3view);
         else
-            FLRender(frame, snapshot.rtv, snapshot.view);
+        {
+            bool restoreScaling = FLApplySnapshotScaling(snapshot);
+            try { FLRender(frame, snapshot.rtv, snapshot.view); }
+            finally
+            {
+                if (restoreScaling)
+                    context.UpdateSubresource(psData, psBuffer);
+            }
+        }
             
         context.CopyResource(snapshot.txtStage, snapshot.txt);
 
@@ -231,6 +237,7 @@ class Snapshot
     public ID3D11VideoProcessorOutputView  d3rtv;
     public Viewport                        view;
     public RawRect                         d3view;
+    public System.Numerics.Vector4?        Scale;
 
     public Snapshot(ID3D11Device device, ID3D11VideoDevice vd, ID3D11VideoProcessorEnumerator ve, uint width, uint height)
     {

@@ -1,12 +1,15 @@
 ﻿using System.Runtime.InteropServices;
 
 using Vortice;
+using Vortice.Direct3D;
 using Vortice.Direct3D11;
 using Vortice.DXGI;
 using Vortice.Mathematics;
 
 using ID3D11VideoContext    = Vortice.Direct3D11.ID3D11VideoContext;
 using ID3D11VideoDevice     = Vortice.Direct3D11.ID3D11VideoDevice;
+using ID3D11Texture2D       = Vortice.Direct3D11.ID3D11Texture2D;
+using ID3D11DeviceContext   = Vortice.Direct3D11.ID3D11DeviceContext;
 
 using FlyleafLib.MediaFramework.MediaDecoder;
 using FlyleafLib.MediaFramework.MediaFrame;
@@ -16,7 +19,7 @@ namespace FlyleafLib.MediaFramework.MediaRenderer;
 public unsafe partial class Renderer
 {
     public bool                     D3Disposed      { get; private set; } = true;
-    object lockD3 = new();
+    readonly object lockD3 = new();
 
     public VideoFrameFormat         FieldType       { get; private set; } = VideoFrameFormat.Progressive;
     public bool                     SuperResolution { get; private set; }
@@ -25,6 +28,15 @@ public unsafe partial class Renderer
     ID3D11VideoProcessor            vp;
     ID3D11VideoContext              vc;
     ID3D11VideoProcessorEnumerator  ve;
+    ID3D11DeviceContext             d3PackContext;
+    ID3DDeviceContextState          d3PackState;
+    ID3D11Multithread               d3PackMultithread;
+    ID3D11Buffer                    d3PackBuffer;
+    readonly Dictionary<Format, bool> d3PackFormats = [];
+    bool                            d3PackUnavailable;
+    static readonly ID3D11ShaderResourceView[] d3PackUnboundPlanes = new ID3D11ShaderResourceView[4];
+    D3PaddingSurface                d3Padding;
+    bool                            d3ResiteChroma;
     static VideoProcessorContentDescription
                                     vped        = new()
     {   // TBR: should have max sizes here or possible fail on blt?
@@ -70,6 +82,25 @@ public unsafe partial class Renderer
     RenderTargetViewDescription[]   d3rtvDesc   = new RenderTargetViewDescription[2];
     FillPlanesDelegate              D3FillPlanesStage;
     VideoProcessorRotation          d3Rotation  = VideoProcessorRotation.Identity;
+    RawRect                         d3SourceRect;
+    bool                            d3PaddedSource;
+    D3PaddingBlit?                  d3PaddingBlit;
+
+    readonly record struct D3PaddingBlit(uint Width, uint Height, Box ReadRegion, uint X, uint Y);
+
+    internal struct D3PaddingSurface
+    {
+        internal ID3D11Texture2D Texture;
+        internal ID3D11VideoProcessorOutputView Output;
+
+        internal void Dispose()
+        {
+            Output?.Dispose();
+            Texture?.Dispose();
+            this = default;
+        }
+    }
+    readonly record struct D3InputConfig(ColorSpaceType? ColorSpace, bool PackPlanes, bool ResiteChroma);
 
     bool                            d3CanPresent; // Don't render / present during out of bounds viewport
 
@@ -134,8 +165,9 @@ public unsafe partial class Renderer
         FFmpegSetup();
     }
 
-    bool D3Config(AVFrame* frame)
+    bool D3Config(AVFrame* frame, D3InputConfig input)
     {
+        d3ResiteChroma = input.ResiteChroma;
         if (VideoDecoder.HWAccelerated)
             D3HWConfig();
         else
@@ -156,17 +188,250 @@ public unsafe partial class Renderer
 
         d3ColorIn.YCbCr_Matrix = scfg.ColorSpace != ColorSpace.BT601 ? 1u : 0u;
 
-        vc.VideoProcessorSetStreamColorSpace(vp, 0, d3ColorIn);
+        if (input.ColorSpace is { } colorSpace)
+        {
+            using var videoContext = vc.QueryInterfaceOrNull<ID3D11VideoContext1>();
+            videoContext.VideoProcessorSetStreamColorSpace1(vp, 0, colorSpace);
+            videoContext.VideoProcessorSetOutputColorSpace1(vp, ColorSpaceType.RgbFullG22NoneP709);
+        }
+        else
+        {
+            vc.VideoProcessorSetStreamColorSpace(vp, 0, d3ColorIn);
+            vc.VideoProcessorSetOutputColorSpace(vp, d3ColorOut);
+        }
 
         return true;
     }
+
+    D3InputConfig? D3SelectInput(VideoFrameFormat fieldType)
+    {
+        var desc = scfg.PixelFormatDesc;
+        bool hw = VideoDecoder.HWAccelerated;
+        if (scfg.ColorType != ColorType.YUV)
+            return hw || scfg.ColorType == ColorType.RGB ? new D3InputConfig() : null;
+
+        if (!hw && scfg.PixelFormat is AVPixelFormat.Uyvy422 or AVPixelFormat.Yvyu422)
+            return null;
+
+        bool packSoftware = !hw && scfg.PixelPlanes > 1;
+        Format format = hw ? ffTextureDesc.Format : packSoftware ? Format.NV12 : Format.YUY2;
+        D3InputConfig input = new(null, packSoftware, false);
+        if (packSoftware)
+        {
+            if (!D3CanPackPlanes(format))
+                return null;
+
+            if (desc->log2_chroma_w != 1 ||
+                (desc->log2_chroma_h != 1 && scfg.FieldOrder != VideoFrameFormat.Progressive))
+                return input with { ResiteChroma = true };
+        }
+
+        if (scfg.ChromaLocation == AVChromaLocation.Unspecified || (desc->log2_chroma_w == 0 && desc->log2_chroma_h == 0))
+            return input;
+
+        // The SW upload averages the two rows when packing 4:2:2 into 4:2:0.
+        var location = scfg.ChromaLocation;
+        if (desc->log2_chroma_h == 0 && location is AVChromaLocation.Left or AVChromaLocation.Topleft or AVChromaLocation.Bottomleft)
+            location = AVChromaLocation.Left;
+
+        bool full = scfg.ColorRange == ColorRange.Full;
+        ColorSpaceType? nativeColorSpace = (location, scfg.ColorSpace, scfg.HDRFormat, full) switch
+        {
+            (AVChromaLocation.Left, ColorSpace.BT601, HDRFormat.None, false) => ColorSpaceType.YcbcrStudioG22LeftP601,
+            (AVChromaLocation.Left, ColorSpace.BT601, HDRFormat.None, true) => ColorSpaceType.YcbcrFullG22LeftP601,
+            (AVChromaLocation.Left, ColorSpace.BT709, HDRFormat.None, false) => ColorSpaceType.YcbcrStudioG22LeftP709,
+            (AVChromaLocation.Left, ColorSpace.BT709, HDRFormat.None, true) => ColorSpaceType.YcbcrFullG22LeftP709,
+            (AVChromaLocation.Left, ColorSpace.BT2020, HDRFormat.None, false) => ColorSpaceType.YcbcrStudioG22LeftP2020,
+            (AVChromaLocation.Left, ColorSpace.BT2020, HDRFormat.None, true) => ColorSpaceType.YcbcrFullG22LeftP2020,
+            (AVChromaLocation.Left, ColorSpace.BT2020, HDRFormat.HDR10, false) => ColorSpaceType.YcbcrStudioG2084LeftP2020,
+            (AVChromaLocation.Topleft, ColorSpace.BT2020, HDRFormat.None, false) => ColorSpaceType.YcbcrStudioG22TopLeftP2020,
+            (AVChromaLocation.Topleft, ColorSpace.BT2020, HDRFormat.HDR10, false) => ColorSpaceType.YcbcrStudioG2084TopLeftP2020,
+            (AVChromaLocation.Topleft, ColorSpace.BT2020, HDRFormat.HLG, false) => ColorSpaceType.YcbcrStudioGhlgTopLeftP2020,
+            (AVChromaLocation.Topleft, ColorSpace.BT2020, HDRFormat.HLG, true) => ColorSpaceType.YcbcrFullGhlgTopLeftP2020,
+            (AVChromaLocation.Center, ColorSpace.BT601, HDRFormat.None, true) => ColorSpaceType.YcbcrFullG22NoneP709X601,
+            _ => null
+        };
+
+        if (nativeColorSpace is { } colorSpace && D3SupportsInputColorSpace(format, colorSpace))
+            return input with { ColorSpace = colorSpace };
+
+        // The legacy SDR path assumes left siting. Normalize other positions in the input planes.
+        if (scfg.HDRFormat != HDRFormat.None || scfg.ColorSpace == ColorSpace.BT2020)
+            return null;
+        if (location == AVChromaLocation.Left)
+            return input;
+        if (format is (Format.NV12 or Format.P010 or Format.P016) && D3CanPackPlanes(format))
+            return input with { PackPlanes = true, ResiteChroma = true };
+
+        // Keep D3D11 deinterlacing for SDR input that the processor can read directly.
+        if (fieldType != VideoFrameFormat.Progressive &&
+            ve.CheckVideoProcessorFormat(format, out var support).Success && (support & VideoProcessorFormatSupport.Input) != 0)
+            return input;
+
+        return null;
+    }
+
+    bool D3SupportsInputColorSpace(Format format, ColorSpaceType colorSpace)
+    {
+        using var videoContext = vc.QueryInterfaceOrNull<ID3D11VideoContext1>();
+        using var enumerator = ve.QueryInterfaceOrNull<ID3D11VideoProcessorEnumerator1>();
+        if (videoContext == null || enumerator == null)
+            return false;
+
+        try
+        {
+            var output = (Format)ucfg.SwapChainFormat;
+            const ColorSpaceType outputSpace = ColorSpaceType.RgbFullG22NoneP709;
+            return enumerator.CheckVideoProcessorFormatConversion(format, colorSpace, output, outputSpace) &&
+                (output == Format.B8G8R8A8_UNorm ||
+                 enumerator.CheckVideoProcessorFormatConversion(format, colorSpace, Format.B8G8R8A8_UNorm, outputSpace));
+        }
+        catch (SharpGen.Runtime.SharpGenException)
+        {
+            return false;
+        }
+    }
+
+    bool D3CanPackPlanes(Format format)
+    {
+        if (d3PackUnavailable)
+            return false;
+
+        if (!d3PackFormats.TryGetValue(format, out bool supported))
+            d3PackFormats[format] = supported = D3ProbePackFormat(format);
+        return supported;
+    }
+
+    bool D3ProbePackFormat(Format format)
+    {
+        try
+        {
+            var test = d3txtDesc;
+            test.Width = test.Height = 16;
+            test.Format = format;
+            using var texture = device.CreateTexture2D(test);
+            using var luma = device.CreateRenderTargetView(texture, D3PlaneTarget(format, false));
+            using var chroma = device.CreateRenderTargetView(texture, D3PlaneTarget(format, true));
+            var view = vpivd;
+            view.Texture2D.ArraySlice = 0;
+            using var input = vd.CreateVideoProcessorInputView(texture, ve, view);
+            return true;
+        }
+        catch (SharpGen.Runtime.SharpGenException)
+        {
+            return false;
+        }
+    }
+
+    bool D3EnsurePackPipeline()
+    {
+        lock (lockD3)
+        {
+            if (d3PackContext != null)
+                return true;
+            if (d3PackUnavailable)
+                return false;
+
+            try
+            {
+                d3PackBuffer = device.CreateBuffer(psDesc);
+                if (!D3TryInitPackState())
+                    d3PackContext = device.CreateDeferredContext();
+                return true;
+            }
+            catch (SharpGen.Runtime.SharpGenException)
+            {
+                d3PackUnavailable = true;
+                return false;
+            }
+            finally
+            {
+                if (d3PackContext == null)
+                {
+                    d3PackBuffer?.Dispose();
+                    d3PackBuffer = null;
+                }
+            }
+        }
+    }
+
+    bool D3TryInitPackState()
+    {
+        using var device1 = device.QueryInterfaceOrNull<ID3D11Device1>();
+        if (device1 == null)
+            return false;
+
+        var pack = context.QueryInterfaceOrNull<ID3D11DeviceContext1>();
+        if (pack == null)
+            return false;
+
+        ID3DDeviceContextState state = null;
+        ID3D11Multithread multithread = null;
+        try
+        {
+            state = device1.CreateDeviceContextState<ID3D11Device1>(CreateDeviceContextStateFlags.None, [FeatureLevel], out _);
+            multithread = device.QueryInterface<ID3D11Multithread>();
+            multithread.Enter();
+            try
+            {
+                using var previous = pack.SwapDeviceContextState(state);
+                try { D3SetPackPipeline(pack); }
+                finally { pack.SwapDeviceContextState(previous).Dispose(); }
+            }
+            finally { multithread.Leave(); }
+
+            d3PackState = state;
+            d3PackMultithread = multithread;
+            d3PackContext = pack;
+            return true;
+        }
+        catch (SharpGen.Runtime.SharpGenException)
+        {
+            return false;
+        }
+        finally
+        {
+            if (d3PackState == null)
+            {
+                state?.Dispose();
+                multithread?.Dispose();
+                pack.Dispose();
+            }
+        }
+    }
+
+    void D3SetPackPipeline(ID3D11DeviceContext pack)
+    {
+        pack.IASetVertexBuffer(0, vertexBuffer, sizeof(float) * 5);
+        pack.IASetInputLayout(inputLayout);
+        pack.IASetPrimitiveTopology(PrimitiveTopology.TriangleList);
+        pack.VSSetShader(vsSimple);
+        pack.PSSetConstantBuffer(0, d3PackBuffer);
+        pack.PSSetSampler(0, samplerLinear);
+    }
+
+    RenderTargetViewDescription D3PlaneTarget(Format format, bool chroma)
+    {
+        var desc = d3rtvDesc[chroma ? 1 : 0];
+        if (format != Format.NV12)
+            desc.Format = chroma ? Format.R16G16_UNorm : Format.R16_UNorm;
+        return desc;
+    }
     bool D3HWConfig()
     {
+        d3PaddedSource = false;
+        d3txtDesc.Format = ffTextureDesc.Format;
+        d3txtDesc.Width = scfg.txtWidth;
+        d3txtDesc.Height = scfg.txtHeight;
+
+        if (d3ResiteChroma)
+        {
+            FLHWConfig(); // Set the decoder texture plane views used by the packing shaders.
+            D3ConfigurePlaneShaders(PSCase.HW);
+        }
+
         FillPlanes  = D3HWFillPlanes;
         psCase      = PSCase.HWD3;
-
-        d3txtDesc.Width = scfg.txtWidth;
-        d3txtDesc.Height= scfg.txtHeight;
 
         return true;
     }
@@ -180,56 +445,59 @@ public unsafe partial class Renderer
         else
             FLSwsConfig(frame);
 
-        context.VSSetShader(vsSimple);
         vpivd.Texture2D.ArraySlice = 0;
 
         D3FillPlanesStage   = FillPlanes;
         FillPlanes          = D3SWFillPlanes;
+        var layout          = psCase;
         psCase              = PSCase.SWD3;
-        d3txtDesc.Width     = scfg.txtWidth  & ~1u;
-        d3txtDesc.Height    = scfg.txtHeight & ~1u;
+        d3txtDesc.Format    = Format.NV12;
+        d3txtDesc.Width     = ChromaPlaneSize(scfg.txtWidth, 1) * 2;
+        d3txtDesc.Height    = ChromaPlaneSize(scfg.txtHeight, 1) * 2;
+        d3PaddedSource      = layout is PSCase.YUVSemiPlanar or PSCase.YUVPlanar &&
+            (d3txtDesc.Width != scfg.txtWidth || d3txtDesc.Height != scfg.txtHeight);
 
-        // RGB
-        // Single Plane (Packed): RGBA
-        // RGBA Direct Support
-
-        if (canFL && scfg.ColorType == ColorType.YUV)
-        {   // YUV
-
-            // Single Plane (Packed): Y210le, Yuyv422, Yvyu422, Uyvy422
-            // YUY2 Direct Support
-
-            if (scfg.PixelPlanes == 2)
-            {   // Two Planes (Semi-Planar Y_UV - No Alpha) | nv12,nv21,nv24,nv42,p010le,p016le,p410le,p416le | (log2_chroma_w != log2_chroma_h / Interleaved) (? nv16,nv20le,p210le,p216le)
-                psYId = "d3a";
-                if (psYId == psYIdPrev)
-                    return true;
-
-                D3SetPSY(psYId, @"
-color = float4(Texture1.Sample(Sampler, input.Texture).r, 0, 0, 1);
-");
-                psUVId = "d3uvs";
-                D3SetPSUV(psUVId, @"
-color = float4(Texture2.Sample(Sampler, input.Texture).rg, 0, 1);
-");
-            }
-            else if (scfg.PixelPlanes > 2) // Possible Alpha
-            {   // Three Planes (Planar Y_U_V(_A) - Alpha)
-                psYId = "d3b";
-                if (psYId == psYIdPrev)
-                    return true;
-
-                D3SetPSY(psYId, @"
-color = float4(Texture1.Sample(Sampler, input.Texture).r, 0, 0, 1);
-");
-                psUVId = "d3uv";
-                D3SetPSUV(psUVId, @"
-color = float4(Texture2.Sample(Sampler, input.Texture).r, Texture3.Sample(Sampler, input.Texture).r, 0, 1);
-");
-            }
-        }
+        if (layout is PSCase.YUVSemiPlanar or PSCase.YUVPlanar)
+            D3ConfigurePlaneShaders(layout);
 
         return true;
+    }
+
+    void D3ConfigurePlaneShaders(PSCase layout)
+    {
+        PSBufferType packData = new();
+        if (d3ResiteChroma)
+        {
+            FLConfigureChromaSiting(layout, ref packData);
+            packData.UVOffset = 0.5f / scfg.txtWidth;
+        }
+
+        int chromaShiftX = scfg.PixelFormatDesc->log2_chroma_w;
+        int chromaShiftY = scfg.PixelFormatDesc->log2_chroma_h;
+        float chromaExtentX = ChromaPlaneSize(scfg.txtWidth, chromaShiftX) << chromaShiftX;
+        float chromaExtentY = ChromaPlaneSize(scfg.txtHeight, chromaShiftY) << chromaShiftY;
+        // The aligned destination extends the source grid by at most one luma row or column.
+        // Clamp sampling repeats that edge in the padding. A direct UV copy uses the chroma extent.
+        packData.PackScale = new(d3txtDesc.Width / (float)scfg.txtWidth, d3txtDesc.Height / (float)scfg.txtHeight,
+                                 d3txtDesc.Width / chromaExtentX, d3txtDesc.Height / chromaExtentY);
+        context.UpdateSubresource(packData, d3PackBuffer);
+
+        const string yShader = "color = float4(Texture1.Sample(Sampler, input.Texture * Config.packScale.xy).r, 0, 0, 1);";
+        psYId = "d3y";
+        if (psYId != psYIdPrev)
+            D3SetPSY(psYId, yShader);
+
+        bool fields = d3ResiteChroma && scfg.FieldOrder != VideoFrameFormat.Progressive;
+        string code = d3ResiteChroma ? "SampleLeftChroma({0}, input.Texture * Config.packScale.xy)"
+                                     : "{0}.Sample(Sampler, input.Texture * Config.packScale.zw)";
+        string uv = string.Format(code, "Texture2");
+        bool swapped = layout == PSCase.YUVSemiPlanar && scfg.PixelComps[1].offset > scfg.PixelComps[2].offset;
+        string chroma = layout == PSCase.YUVPlanar
+            ? $"{uv}.r, {string.Format(code, "Texture3")}.r"
+            : $"{uv}.{(swapped ? "gr" : "rg")}";
+        psUVId = $"d3uv{layout}{swapped}{d3ResiteChroma}{fields}";
+        if (psUVId != psUVIdPrev)
+            D3SetPSUV(psUVId, $"color = float4({chroma}, 0, 1);", fields ? ["dChromaFields"] : null);
     }
 
     VideoFrame D3HWFillPlanes(ref AVFrame* frame)
@@ -241,21 +509,37 @@ color = float4(Texture2.Sample(Sampler, input.Texture).r, Texture3.Sample(Sample
             return null;
         }
 
-        vpivd.Texture2D.ArraySlice = (uint)frame->data[1];
-
         VideoFrame mFrame = new()
         {
             AVFrame     = frame,
-            Timestamp   = (long)(frame->pts * scfg.Timebase) - VideoDecoder.Demuxer.StartTime,
-            VPIV        = vd.CreateVideoProcessorInputView(ffTexture, ve, vpivd)
+            Timestamp   = (long)(frame->pts * scfg.Timebase) - VideoDecoder.Demuxer.StartTime
         };
 
+        D3BindHardwareInput(mFrame);
         frame = av_frame_alloc();
         return mFrame;
+    }
+
+    void D3BindHardwareInput(VideoFrame frame)
+    {
+        var slice = (uint)frame.AVFrame->data[1];
+        if (!d3ResiteChroma)
+        {
+            vpivd.Texture2D.ArraySlice = slice;
+            frame.VPIV = vd.CreateVideoProcessorInputView(ffTexture, ve, vpivd);
+            return;
+        }
+
+        srvDesc[0].Texture2DArray.FirstArraySlice = srvDesc[1].Texture2DArray.FirstArraySlice = slice;
+        using var y = device.CreateShaderResourceView(ffTexture, srvDesc[0]);
+        using var uv = device.CreateShaderResourceView(ffTexture, srvDesc[1]);
+        D3AttachPackedSurface(frame, D3PackSurface([y, uv]));
     }
     VideoFrame D3SWFillPlanes(ref AVFrame* frame)
     {
         var mFrame = D3FillPlanesStage(ref frame);
+        if (mFrame == null)
+            return null;
 
         if (txtDesc[0].Format == Format.YUY2 || txtDesc[0].Format == Format.R8G8B8A8_UNorm) // TBR: Direct YUY2 | RGBA
         {
@@ -264,31 +548,84 @@ color = float4(Texture2.Sample(Sampler, input.Texture).r, Texture3.Sample(Sample
             return mFrame;
         }
 
-        var nv12 = device.CreateTexture2D(d3txtDesc);
-        var rtvY = device.CreateRenderTargetView(nv12, d3rtvDesc[0]);
-
-        context.PSSetShaderResources(0, mFrame.SRV);
-        context.OMSetRenderTargets(rtvY);
-        context.RSSetViewport(0, 0, d3txtDesc.Width, d3txtDesc.Height);
-        context.PSSetShader(d3psY);
-        context.Draw(6, 0);
-        rtvY.Dispose();
-
-        if (mFrame.SRV.Length > 1)
-        {
-            var rtvUV = device.CreateRenderTargetView(nv12, d3rtvDesc[1]);
-            context.OMSetRenderTargets(rtvUV);
-            context.RSSetViewport(0, 0, d3txtDesc.Width >> 1, d3txtDesc.Height >> 1);
-            context.PSSetShader(d3psUV);
-            context.Draw(6, 0);
-            rtvUV.Dispose();
-        }
-        
-        mFrame.Dispose();
-        mFrame.Texture  = [nv12];
-        mFrame.VPIV     = vd.CreateVideoProcessorInputView(nv12, ve, vpivd);
-
+        ID3D11Texture2D packed;
+        try { packed = D3PackSurface(mFrame.SRV); }
+        finally { mFrame.Dispose(); }
+        D3AttachPackedSurface(mFrame, packed);
         return mFrame;
+    }
+
+    ID3D11Texture2D D3PackSurface(ID3D11ShaderResourceView[] planes)
+    {
+        var surface = device.CreateTexture2D(d3txtDesc);
+        try
+        {
+            using var rtvY = device.CreateRenderTargetView(surface, D3PlaneTarget(d3txtDesc.Format, false));
+            using var rtvUV = device.CreateRenderTargetView(surface, D3PlaneTarget(d3txtDesc.Format, true));
+            if (d3PackState != null)
+            {
+                var pack = (ID3D11DeviceContext1)d3PackContext;
+                // Keep the swap and both draws atomic with respect to the immediate context.
+                d3PackMultithread.Enter();
+                try
+                {
+                    using var previous = pack.SwapDeviceContextState(d3PackState);
+                    try { D3DrawPack(pack, planes, rtvY, rtvUV); }
+                    finally
+                    {
+                        pack.UnsetRenderTargets();
+                        pack.PSSetShaderResources(0, d3PackUnboundPlanes);
+                        pack.SwapDeviceContextState(previous).Dispose();
+                    }
+                }
+                finally { d3PackMultithread.Leave(); }
+            }
+            else
+            {
+                var pack = d3PackContext;
+                D3SetPackPipeline(pack);
+                D3DrawPack(pack, planes, rtvY, rtvUV);
+                pack.FinishCommandList(false, out var commands).CheckError();
+                using (commands)
+                    context.ExecuteCommandList(commands, true);
+            }
+            return surface;
+        }
+        catch
+        {
+            surface.Dispose();
+            throw;
+        }
+    }
+
+    void D3DrawPack(ID3D11DeviceContext pack, ID3D11ShaderResourceView[] planes,
+        ID3D11RenderTargetView rtvY, ID3D11RenderTargetView rtvUV)
+    {
+        pack.PSSetShaderResources(0, planes);
+        pack.OMSetRenderTargets(rtvY);
+        pack.RSSetViewport(0, 0, d3txtDesc.Width, d3txtDesc.Height);
+        pack.PSSetShader(d3psY);
+        pack.Draw(6, 0);
+
+        pack.OMSetRenderTargets(rtvUV);
+        pack.RSSetViewport(0, 0, d3txtDesc.Width >> 1, d3txtDesc.Height >> 1);
+        pack.PSSetShader(d3psUV);
+        pack.Draw(6, 0);
+    }
+
+    void D3AttachPackedSurface(VideoFrame frame, ID3D11Texture2D surface)
+    {
+        try
+        {
+            vpivd.Texture2D.ArraySlice = 0;
+            frame.VPIV = vd.CreateVideoProcessorInputView(surface, ve, vpivd);
+            frame.Texture = [surface];
+        }
+        catch
+        {
+            surface.Dispose();
+            throw;
+        }
     }
 
     void D3SetPSY(string uniqueId, ReadOnlySpan<char> sampleHLSL)
@@ -302,11 +639,11 @@ color = float4(Texture2.Sample(Sampler, input.Texture).r, Texture3.Sample(Sample
         d3psY       = shader;
         psYIdPrev   = psYId;
     }
-    void D3SetPSUV(string uniqueId, ReadOnlySpan<char> sampleHLSL)
+    void D3SetPSUV(string uniqueId, ReadOnlySpan<char> sampleHLSL, List<string> defines)
     {
         if (!psShader.TryGetValue(psUVId, out var shader))
         {
-            shader = ShaderCompiler.CompilePS(device, uniqueId, sampleHLSL);
+            shader = ShaderCompiler.CompilePS(device, uniqueId, sampleHLSL, defines);
             psShader[psUVId] = shader;
         }
 
@@ -332,16 +669,17 @@ color = float4(Texture2.Sample(Sampler, input.Texture).r, Texture3.Sample(Sample
                 DisableSuperRes();
         }
 
+        d3CanPresent = D3ApplyViewport(view, width, height, out d3PaddingBlit);
+    }
+
+    bool D3ApplyViewport(Viewport view, int width, int height, out D3PaddingBlit? padding)
+    {
+        padding = null;
         int right   = (int)(view.X + view.Width);
         int bottom  = (int)(view.Y + view.Height);
 
         if (view.Width < 1 || view.Y >= height || view.X >= width || bottom <= 0 || right <= 0)
-        {
-            d3CanPresent = false;
-            return;
-        }
-
-        d3CanPresent = true;
+            return false;
 
         RawRect dst = new(
                 Math.Max((int)view.X, 0),
@@ -349,8 +687,8 @@ color = float4(Texture2.Sample(Sampler, input.Texture).r, Texture3.Sample(Sample
                 Math.Min(right      , width),
                 Math.Min(bottom     , height));
             
-        double croppedWidth     = d3txtDesc.Width   - crop.Width;
-        double croppedHeight    = d3txtDesc.Height  - crop.Height;
+        double croppedWidth     = VisibleWidth;
+        double croppedHeight    = VisibleHeight;
         int dstWidth            = dst.Right  - dst.Left;
         int dstHeight           = dst.Bottom - dst.Top;
 
@@ -413,18 +751,63 @@ color = float4(Texture2.Sample(Sampler, input.Texture).r, Texture3.Sample(Sample
         else
             srcLeft = srcTop = srcRight = srcBottom = 0;
             
-        RawRect src = new(
+        d3SourceRect = new(
             Math.Max(srcLeft    , 0),
             Math.Max(srcTop     , 0),
-            Math.Min(srcRight   , (int)d3txtDesc.Width),
-            Math.Min(srcBottom  , (int)d3txtDesc.Height));
+            Math.Min(srcRight   , (int)(scfg.txtWidth - crop.Right)),
+            Math.Min(srcBottom  , (int)(scfg.txtHeight - crop.Bottom)));
             
-        vc.VideoProcessorSetStreamSourceRect(vp, 0, true, src);
-        vc.VideoProcessorSetStreamDestRect  (vp, 0, true, dst);
+        padding = D3SetBlitRects(dst, new(0, 0, width, height));
+        return true;
+    }
+
+    D3PaddingBlit? D3SetBlitRects(RawRect destination, RawRect target)
+    {
+        var source = d3SourceRect;
+        D3PaddingBlit? padding = null;
+        bool clipPadding = d3PaddedSource &&
+            ((source.Left | source.Top | source.Right | source.Bottom) & 1) != 0 &&
+            source.Right > source.Left && source.Bottom > source.Top;
+        if (clipPadding)
+        {
+            // Some video processors round NV12 source rectangles down to even coordinates.
+            // Render the complete aligned rectangle, then copy its visible part to the RGB output.
+            int left = source.Left & 1, top = source.Top & 1;
+            int right = source.Right & 1, bottom = source.Bottom & 1;
+            bool rotated = d3Rotation is VideoProcessorRotation.Rotation90 or VideoProcessorRotation.Rotation270;
+            int srcWidth = source.Right - source.Left, srcHeight = source.Bottom - source.Top;
+            double scaleX = (destination.Right - destination.Left) / (double)(rotated ? srcHeight : srcWidth);
+            double scaleY = (destination.Bottom - destination.Top) / (double)(rotated ? srcWidth : srcHeight);
+            var (padLeft, padTop, padRight, padBottom) = d3Rotation switch
+            {
+                VideoProcessorRotation.Rotation90  => (bottom, left, top, right),
+                VideoProcessorRotation.Rotation180 => (right, bottom, left, top),
+                VideoProcessorRotation.Rotation270 => (top, right, bottom, left),
+                _ => (left, top, right, bottom)
+            };
+
+            source = new(source.Left - left, source.Top - top, source.Right + right, source.Bottom + bottom);
+            int x = (int)Math.Ceiling(padLeft * scaleX), y = (int)Math.Ceiling(padTop * scaleY);
+            int rightEdge = x + destination.Right - destination.Left, bottomEdge = y + destination.Bottom - destination.Top;
+            int width = rightEdge + (int)Math.Ceiling(padRight * scaleX);
+            int height = bottomEdge + (int)Math.Ceiling(padBottom * scaleY);
+            padding = new((uint)width, (uint)height, new(x, y, 0, rightEdge, bottomEdge, 1),
+                          (uint)destination.Left, (uint)destination.Top);
+            target = destination = new(0, 0, width, height);
+        }
+
+        vc.VideoProcessorSetStreamSourceRect(vp, 0, true, source);
+        vc.VideoProcessorSetStreamDestRect  (vp, 0, true, destination);
+        vc.VideoProcessorSetOutputTargetRect(vp, true, target);
+        return padding;
     }
     void D3SetSize()
     {
+        if (!SwapChain.CanPresent)
+            return;
+
         SwapChain.VPOV?.Dispose();
+        SwapChain.VPOV = null;
         SetSize();
         SwapChain.VPOV = vd.CreateVideoProcessorOutputView(SwapChain.BackBuffer, ve, vpovd);
         vc.VideoProcessorSetOutputTargetRect(vp, true, new(0, 0, ControlWidth, ControlHeight));
@@ -454,6 +837,7 @@ color = float4(Texture2.Sample(Sampler, input.Texture).r, Texture3.Sample(Sample
         crop            = scfg.Crop + userCrop;
         VisibleWidth    = scfg.txtWidth  - crop.Width;
         VisibleHeight   = scfg.txtHeight - crop.Height;
+        d3SourceRect = new((int)crop.Left, (int)crop.Top, (int)(crop.Left + VisibleWidth), (int)(crop.Top + VisibleHeight));
 
         SetVisibleSizeAndRatioHelper();
 
@@ -607,12 +991,13 @@ color = float4(Texture2.Sample(Sampler, input.Texture).r, Texture3.Sample(Sample
         if (postProcessor != null && SwapChain.BackBuffer is { } backBuffer)
             surface = GetPostProcessSurface(false, backBuffer.Description.Width, backBuffer.Description.Height);
 
-        vc.VideoProcessorBlt(vp, surface?.VPOV ?? SwapChain.VPOV, 0, 1, vpsa);
+        D3Blt(surface?.VPOV ?? SwapChain.VPOV, surface?.Texture ?? SwapChain.BackBuffer,
+              surface?.RTV ?? SwapChain.BackBufferRtv, d3PaddingBlit, ref d3Padding);
 
         if (surface != null)
         {
             if (!RunPostProcessor(surface, SwapChain.BackBufferRtv, surface.Width, surface.Height, Viewport, false))
-                vc.VideoProcessorBlt(vp, SwapChain.VPOV, 0, 1, vpsa);
+                D3Blt(SwapChain.VPOV, SwapChain.BackBuffer, SwapChain.BackBufferRtv, d3PaddingBlit, ref d3Padding);
 
             context.OMSetRenderTargets(SwapChain.BackBufferRtv);
         }
@@ -622,14 +1007,39 @@ color = float4(Texture2.Sample(Sampler, input.Texture).r, Texture3.Sample(Sample
 
         D3SubsRender(frame.Timestamp);
     }
-    void D3Render(ID3D11VideoProcessorInputView srv, ID3D11VideoProcessorOutputView rtv, RawRect view, bool secondField = false)
+    void D3Render(ID3D11VideoProcessorInputView srv, ID3D11VideoProcessorOutputView output,
+                  ID3D11Texture2D texture, ID3D11RenderTargetView rtv, RawRect view, bool secondField = false)
     {
-        vc.VideoProcessorSetStreamDestRect  (vp, 0, true, view);
-        vc.VideoProcessorSetOutputTargetRect(vp,    true, view);
+        var padding = D3SetBlitRects(view, view);
 
         vpsa[0].InputSurface= srv;
         vpsa[0].OutputIndex = vpsa[0].InputFrameOrField = secondField ? 1u : 0u;
-        vc.VideoProcessorBlt(vp, rtv, 0, 1, vpsa);
+        D3Blt(output, texture, rtv, padding, ref d3Padding);
+    }
+
+    void D3Blt(ID3D11VideoProcessorOutputView output, ID3D11Texture2D texture,
+               ID3D11RenderTargetView rtv, D3PaddingBlit? padding, ref D3PaddingSurface cache)
+    {
+        if (padding is not { } region)
+        {
+            vc.VideoProcessorBlt(vp, output, 0, 1, vpsa);
+            return;
+        }
+
+        Format format = texture.Description.Format;
+        if (cache.Texture?.Description is not { } desc || desc.Width != region.Width ||
+            desc.Height != region.Height || desc.Format != format)
+        {
+            cache.Dispose();
+            var padded = device.CreateTexture2D(format, region.Width, region.Height, bindFlags: BindFlags.RenderTarget);
+            try { cache.Output = vd.CreateVideoProcessorOutputView(padded, ve, vpovd); }
+            catch { padded.Dispose(); throw; }
+            cache.Texture = padded;
+        }
+
+        vc.VideoProcessorBlt(vp, cache.Output, 0, 1, vpsa).CheckError();
+        context.ClearRenderTargetView(rtv, ucfg.flBackColor);
+        context.CopySubresourceRegion(texture, 0, region.X, region.Y, 0, cache.Texture, 0, region.ReadRegion);
     }
 
     void D3Dispose()
@@ -643,12 +1053,24 @@ color = float4(Texture2.Sample(Sampler, input.Texture).r, Texture3.Sample(Sample
 
         FFmpegDispose();
 
-        if (vp != null)
+        d3Padding.Dispose();
+
+        lock (lockD3)
         {
-            vp.Dispose(); vp = null;
-            ve.Dispose(); ve = null;
-            vc.Dispose(); vc = null;
-            vd.Dispose(); vd = null;
+            d3PackFormats.Clear();
+            d3PackUnavailable = false;
+            d3PackContext?.Dispose(); d3PackContext = null;
+            d3PackState?.Dispose(); d3PackState = null;
+            d3PackMultithread?.Dispose(); d3PackMultithread = null;
+            d3PackBuffer?.Dispose(); d3PackBuffer = null;
+
+            if (vp != null)
+            {
+                vp.Dispose(); vp = null;
+                ve.Dispose(); ve = null;
+                vc.Dispose(); vc = null;
+                vd.Dispose(); vd = null;
+            }
         }
 
         psYIdPrev = psUVIdPrev = null;

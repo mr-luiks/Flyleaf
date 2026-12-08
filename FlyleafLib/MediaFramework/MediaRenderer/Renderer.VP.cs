@@ -3,6 +3,7 @@
 using Vortice.Direct3D11;
 using Vortice.DXGI;
 using Vortice.Mathematics;
+using Point = System.Windows.Point;
 
 using FlyleafLib.MediaFramework.MediaFrame;
 using FlyleafLib.MediaFramework.MediaStream;
@@ -89,8 +90,22 @@ public unsafe partial class Renderer
     public int      SideYPixels     => sideYPixels;
     int             sideXPixels, sideYPixels;
     internal double curRatio, keepRatio, fillRatio;
+    double PanoramaAspectRatio => VideoProcessor == VideoProcessors.D3D11 ? 0 : activeProjection switch
+    {
+        VideoProjection.FisheyePanorama => 4, // 360 degrees around the lens, 90 from rim to center.
+        VideoProjection.DualFisheyePanorama => 2, // 360 degrees of longitude, 180 of latitude.
+        _ => 0
+    };
+    double PictureAspectRatio
+    {
+        get
+        {
+            double panoramaRatio = PanoramaAspectRatio;
+            return panoramaRatio > 0 ? panoramaRatio : keepRatio;
+        }
+    }
 
-    bool            canFL, canD3;
+    bool            canFL;
     int             pendingVPRequests;
     VPRequestType   vpRequests; // Render-thread work, including requests added by the current pass
 
@@ -114,7 +129,7 @@ public unsafe partial class Renderer
     VPRequestType TakeVPRequests()
         => (VPRequestType)Interlocked.Exchange(ref pendingVPRequests, 0);
 
-    VideoProcessors VPSelection()
+    VideoProcessors VPSelection(out bool supportsFlyleaf, out D3InputConfig d3Input)
     {
         /* D3 Pros
          * - Performance & Power Efficiency
@@ -137,42 +152,42 @@ public unsafe partial class Renderer
          * - Slow Performance (CPU/RAM)
          */
 
-        canD3 = vp != null && (VideoDecoder.HWAccelerated ||
-            (!scfg.VFlip && scfg.PixelComp0Depth == 8));
-        
-        canFL = VideoDecoder.HWAccelerated ||
-            (!scfg.PixelFormatDesc->flags.HasFlag(PixFmtFlags.Pal) && (!scfg.PixelFormatDesc->flags.HasFlag(PixFmtFlags.Be) || scfg.PixelComp0Depth <= 8));
+        d3Input = default;
+        supportsFlyleaf = VideoDecoder.HWAccelerated ||
+            (!scfg.MixedPlaneStrides && !scfg.PixelFormatDesc->flags.HasFlag(PixFmtFlags.Pal) &&
+             (!scfg.PixelFormatDesc->flags.HasFlag(PixFmtFlags.Be) || scfg.PixelComp0Depth <= 8));
 
-        // 360 Panoramic mode requires Flyleaf VP (custom pixel shader)
-        if (Pano360._enabled)
-            return canFL ? VideoProcessors.Flyleaf : VideoProcessors.SwsScale;
+        // Projection is performed by the Flyleaf pixel shader.
+        if (Pano360.Enabled)
+            return supportsFlyleaf ? VideoProcessors.Flyleaf : VideoProcessors.SwsScale;
 
-        if (PreferredVideoProcessor == VideoProcessors.D3D11    && canD3)
-            return VideoProcessors.D3D11;
-
-        if (PreferredVideoProcessor == VideoProcessors.Flyleaf  && canFL)
+        var preferred = PreferredVideoProcessor;
+        if (preferred == VideoProcessors.Flyleaf && supportsFlyleaf)
             return VideoProcessors.Flyleaf;
 
-        if (PreferredVideoProcessor == VideoProcessors.SwsScale) // always support?
+        if (preferred == VideoProcessors.SwsScale) // always support?
             return VideoProcessors.SwsScale;
 
-        // Auto Selection | TBR: (Maybe AutoD3D11, AutoFlyleaf or user selection with callback?)
-
         var fieldType = DeInterlace == DeInterlace.Auto ? scfg.FieldOrder : (VideoFrameFormat)DeInterlace;
-
         bool requiresFL =
             // Alpha | Split Frame Alpha | HV Flip | BT.2020/HDR
-            FLDoviSupported() || !canD3 || scfg.ColorSpace == ColorSpace.BT2020 || scfg.iccData != null || userHFlip || userVFlip || SplitFrameAlphaPosition != SplitFrameAlphaPosition.None || scfg.PixelFormatDesc->flags.HasFlag(PixFmtFlags.Alpha) ||
+            FLDoviSupported() || scfg.ColorSpace == ColorSpace.BT2020 || scfg.iccData != null || userHFlip || userVFlip || SplitFrameAlphaPosition != SplitFrameAlphaPosition.None || scfg.PixelFormatDesc->flags.HasFlag(PixFmtFlags.Alpha) ||
             // SW w/o Deinterlace | Super Resolution
             (!VideoDecoder.HWAccelerated && fieldType == VideoFrameFormat.Progressive && !ucfg.SuperResolution);
 
-        if (canFL && requiresFL)
+        // Auto can select Flyleaf before probing any D3D11 resources.
+        if (preferred != VideoProcessors.D3D11 && supportsFlyleaf && requiresFL)
             return VideoProcessors.Flyleaf;
 
-        if (canD3)
-            return VideoProcessors.D3D11;
+        if (VideoDecoder.HWAccelerated || (!scfg.VFlip && !scfg.MixedPlaneStrides && scfg.PixelComp0Depth == 8))
+            lock (lockD3)
+                if (!D3Disposed && vp != null && D3SelectInput(fieldType) is { } input)
+                {
+                    d3Input = input;
+                    return VideoProcessors.D3D11;
+                }
 
-        return VideoProcessors.SwsScale;
+        return supportsFlyleaf ? VideoProcessors.Flyleaf : VideoProcessors.SwsScale;
     }
 
     internal bool VPConfig(VideoStream videoStream, AVFrame* frame)
@@ -188,7 +203,7 @@ public unsafe partial class Renderer
     }
     internal void VPSwitchCheck()
     {   // User's VP Switch
-        if (scfg != null && VideoProcessor != VPSelection())
+        if (scfg != null && VideoProcessor != VPSelection(out _, out _))
             VPRequest(VPRequestType.ReConfigVP);
     }
     void VPSwitch()
@@ -219,10 +234,12 @@ public unsafe partial class Renderer
                 {
                     Frames.Dispose();
 
-                    // Clear Screen
-                    context.OMSetRenderTargets(SwapChain.BackBufferRtv);
-                    context.ClearRenderTargetView(SwapChain.BackBufferRtv, ucfg.flBackColor);
-                    SwapChain.Present(1, PresentFlags.None);
+                    if (SwapChain.CanPresent)
+                    {
+                        context.OMSetRenderTargets(SwapChain.BackBufferRtv);
+                        context.ClearRenderTargetView(SwapChain.BackBufferRtv, ucfg.flBackColor);
+                        SwapChain.Present(1, PresentFlags.None);
+                    }
 
                     return;
                 }
@@ -259,10 +276,7 @@ public unsafe partial class Renderer
         if (mFrame.AVFrame != null) // HW Frame
         {
             if (VideoProcessor == VideoProcessors.D3D11)
-            {
-                vpivd.Texture2D.ArraySlice = (uint)mFrame.AVFrame->data[1];
-                mFrame.VPIV = vd.CreateVideoProcessorInputView(ffTexture, ve, vpivd);
-            }
+                D3BindHardwareInput(mFrame);
             else if (VideoProcessor == VideoProcessors.Flyleaf)
             {
                 srvDesc[0].Texture2DArray.FirstArraySlice = srvDesc[1].Texture2DArray.FirstArraySlice = (uint)mFrame.AVFrame->data[1];
@@ -287,7 +301,10 @@ public unsafe partial class Renderer
 
         var oldVP       = VideoProcessor;
         var vpRequests  = VPRequestType.RotationFlip | VPRequestType.Crop | VPRequestType.UpdatePS | VPRequestType.UpdateSwapChain; // TBR: we should set them all here as we don't compare with previous states
-        VideoProcessor  = VPSelection();
+        var processor = VPSelection(out canFL, out var d3Input);
+        if (processor == VideoProcessors.D3D11 && d3Input.PackPlanes && !D3EnsurePackPipeline())
+            processor = VPSelection(out canFL, out d3Input);
+        VideoProcessor  = processor;
         isPQSpline      = false;
         isDovi          = false;
         DynamicRange    = "SDR";
@@ -303,7 +320,7 @@ public unsafe partial class Renderer
                 RefreshD3Filters();
             }
 
-            D3Config(frame);
+            D3Config(frame, d3Input);
         }
         else
         {
@@ -314,12 +331,8 @@ public unsafe partial class Renderer
                 if (oldVP == VideoProcessors.D3D11)
                 {
                     SwapChain.VPOV?.Dispose();
-
-                    if (psCase == PSCase.SWD3) // prev
-                    {
-                        context.VSSetShader(vsMain);
-                        psIdPrev = "f^"; // force SetPS
-                    }
+                    context.VSSetShader(vsMain);
+                    psIdPrev = null;
 
                     if (FieldType != VideoFrameFormat.Progressive)
                     {
@@ -332,6 +345,7 @@ public unsafe partial class Renderer
             }
 
             FLSwsConfig(frame);
+            FLConfigureChromaSiting(psCase, ref psData);
         }
 
         if (player != null)
@@ -482,17 +496,38 @@ public unsafe partial class Renderer
 
     IDXGIOutput GetCurrentOutput()
     {
-        nint monitor = MonitorFromWindow(SwapChain.ControlHwnd, MonitorOptions.MONITOR_DEFAULTTONEAREST);
+        nint monitor = MonitorFromWindow(SwapChain.DisplayHwnd, MonitorOptions.MONITOR_DEFAULTTONEAREST);
+        var current = FindMonitorOutput(DXGIAdapter, monitor);
+        if (current != null || monitor == 0 || SwapChain.ControlHwnd != 0 || SwapChain.DisplayHwnd == 0)
+            return current;
 
-        for (uint i = 0; DXGIAdapter.EnumOutputs(i, out var output).Success; i++)
+        // A WinUI window can be on a display driven by a different adapter than the renderer.
+        if (DXGI.CreateDXGIFactory1(out IDXGIFactory1 factory).Failure)
+            return null;
+
+        using (factory)
         {
-            if (output.Description.Monitor == monitor)
-                return output;
-
-            output.Dispose();
+            for (uint i = 0; factory.EnumAdapters1(i, out var adapter).Success; i++)
+            {
+                using (adapter)
+                    if (FindMonitorOutput(adapter, monitor) is { } output)
+                        return output;
+            }
         }
 
         return null;
+
+        static IDXGIOutput FindMonitorOutput(IDXGIAdapter adapter, nint monitor)
+        {
+            for (uint i = 0; adapter.EnumOutputs(i, out var output).Success; i++)
+            {
+                if (output.Description.Monitor == monitor)
+                    return output;
+
+                output.Dispose();
+            }
+            return null;
+        }
     }
     internal void UpdateSize(int width, int height)
     {
@@ -501,6 +536,9 @@ public unsafe partial class Renderer
     }
     void SetSize()
     {
+        if (!SwapChain.CanPresent)
+            return;
+
         SwapChain.SetSize();
 
         fillRatio = ControlWidth / (double)ControlHeight;
@@ -512,56 +550,67 @@ public unsafe partial class Renderer
     void SetViewport(int width, int height)
     {
         var stream = scfg;
+        bool shouldFill = !OriginalSize && player?.Host?.Player_HandlesRatioResize(width, height) == true;
+        Viewport = CalculateViewport(width, height, curRatio, fillRatio, zoom, zoomCenter,
+            panXOffset, panYOffset, OriginalSize, shouldFill, out sideXPixels, out sideYPixels);
+        var viewport = Viewport;
+        Volatile.Write(ref videoViewport, stream != null && width > 0 && height > 0 && viewport.Width > 0 && viewport.Height > 0
+            ? new VideoViewportSnapshot(stream, new(viewport.X / (double)width, viewport.Y / (double)height,
+                viewport.Width / (double)width, viewport.Height / (double)height))
+            : null);
+        ViewportChanged?.Invoke(this, EventArgs.Empty);
+    }
+
+    Viewport CalculateViewport(int width, int height, double ratio, double surfaceRatio, double zoom, Point center,
+        double panX, double panY, bool originalSize, bool shouldFill, out int sideX, out int sideY)
+    {
+        sideX = sideY = 0;
+        if (width <= 0 || height <= 0 || !double.IsFinite(ratio) || ratio <= 0)
+            return default;
+
         int newWidth, newHeight;
-        if (OriginalSize && VisibleHeight > 0 && keepRatio > 0)
+        if (originalSize && VisibleHeight > 0 && keepRatio > 0)
         {
             // Correct non-square source pixels using the display ratio before rotation.
             // Both the swap-chain surface and the resulting viewport use physical pixels.
             int sourceHeight = (int)VisibleHeight;
             int sourceWidth = Math.Max(1, (int)Math.Round(sourceHeight * keepRatio));
+            double panoramaRatio = PanoramaAspectRatio;
+            if (panoramaRatio > 0)
+                sourceHeight = Math.Max(1, (int)Math.Round(sourceWidth / panoramaRatio));
             if (rotation is 90 or 270)
                 (sourceWidth, sourceHeight) = (sourceHeight, sourceWidth);
 
-            sideXPixels = width - sourceWidth;
-            sideYPixels = height - sourceHeight;
+            sideX       = width - sourceWidth;
+            sideY       = height - sourceHeight;
             newWidth    = (int)(sourceWidth * zoom);
             newHeight   = (int)(sourceHeight * zoom);
         }
         else
         {
-            bool shouldFill = player?.Host?.Player_HandlesRatioResize(width, height) == true;
-
             // A subpixel fit at the surface edge can become a full uncovered pixel
             // when the fitted viewport is truncated to integer dimensions.
-            if (curRatio < fillRatio)
+            if (ratio < surfaceRatio)
             {
-                double unusedWidth = width - height * curRatio;
+                double unusedWidth = width - height * ratio;
                 newHeight   = (int)(height * zoom);
-                newWidth    = shouldFill || unusedWidth < 1 ? (int)(width * zoom) : (int)(newHeight * curRatio);
-                sideXPixels = (int)unusedWidth & ~1;
-                sideYPixels = 0;
+                newWidth    = shouldFill || unusedWidth < 1 ? (int)(width * zoom) : (int)(newHeight * ratio);
+                sideX       = (int)unusedWidth & ~1;
             }
             else
             {
-                double unusedHeight = height - width / curRatio;
+                double unusedHeight = height - width / ratio;
                 newWidth    = (int)(width * zoom);
-                newHeight   = shouldFill || unusedHeight < 1 ? (int)(height * zoom) : (int)(newWidth / curRatio);
-                sideXPixels = 0;
-                sideYPixels = (int)unusedHeight & ~1;
+                newHeight   = shouldFill || unusedHeight < 1 ? (int)(height * zoom) : (int)(newWidth / ratio);
+                sideY       = (int)unusedHeight & ~1;
             }
         }
 
-        int x = (int)(width * panXOffset) + sideXPixels / 2;
-        int y = (int)(height * panYOffset) + sideYPixels / 2;
-        int xZoomPixels = newWidth - (width - sideXPixels);
-        int yZoomPixels = newHeight - (height - sideYPixels);
-        var viewport = new Viewport((int)(x - xZoomPixels * (float)zoomCenter.X), (int)(y - yZoomPixels * (float)zoomCenter.Y), newWidth, newHeight);
-        Viewport = viewport;
-        Volatile.Write(ref videoViewport, stream != null && width > 0 && height > 0 && newWidth > 0 && newHeight > 0
-            ? new VideoViewportSnapshot(stream, new(viewport.X / (double)width, viewport.Y / (double)height,
-                newWidth / (double)width, newHeight / (double)height))
-            : null);
-        ViewportChanged?.Invoke(this, EventArgs.Empty);
+        int x = (int)(width * panX) + sideX / 2;
+        int y = (int)(height * panY) + sideY / 2;
+        int xZoomPixels = newWidth - (width - sideX);
+        int yZoomPixels = newHeight - (height - sideY);
+        return new Viewport((int)(x - xZoomPixels * (float)center.X), (int)(y - yZoomPixels * (float)center.Y), newWidth, newHeight);
     }
     void SetRotation()
     {
@@ -582,7 +631,7 @@ public unsafe partial class Renderer
     {
         bool isKeep = AspectRatio == AspectRatio.Keep;
         if (isKeep)
-            curRatio = keepRatio;
+            curRatio = PictureAspectRatio;
         else if (AspectRatio == AspectRatio.Fill)
             curRatio = fillRatio;
         else
@@ -613,7 +662,8 @@ public unsafe partial class Renderer
 
         if (AspectRatio == AspectRatio.Keep)
         {
-            curRatio = rotation == 0 || rotation == 180 ? keepRatio : 1 / keepRatio;
+            double ratio = PictureAspectRatio;
+            curRatio = rotation == 0 || rotation == 180 ? ratio : 1 / ratio;
             player?.Host?.Player_RatioChanged(curRatio);
         }
     }
@@ -638,6 +688,6 @@ enum VPRequestType
     UpdatePS        = 1 << 8,   // Flyleaf
     UpdateVS        = 1 << 9,   // Flyleaf
     UpdateHDR       = 1 << 10,
-    UpdatePano      = 1 << 11,  // Flyleaf - 360 Panoramic params update
+    UpdatePano      = 1 << 11,  // Flyleaf - projection constants
     UpdateSwapChain = 1 << 12,  // SDR <-> HDR/scRGB output
 }

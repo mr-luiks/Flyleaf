@@ -13,6 +13,8 @@ public unsafe partial class Renderer
     volatile bool   canIdle;
     volatile bool   isIdleRunning;
     object          lockRenderLoops = new();
+    bool            lastOutputField;
+    bool            primaryDrewFrame;
 
     internal void RenderRequest(VideoFrame frame = null, bool forceClear = false)
     {
@@ -25,9 +27,10 @@ public unsafe partial class Renderer
                 if (isPQSpline)
                     FLHDRDetectReset();
                 Frames.SetRendererFrame(frame);
+                lastOutputField = false;
             }
 
-            if (!SwapChain.CanPresent || !canIdle || isIdleRunning)
+            if (!canIdle || isIdleRunning || !HasOutputToRender())
                 return;
 
             isIdleRunning = true;
@@ -57,11 +60,11 @@ public unsafe partial class Renderer
     void RenderIdleLoop()
     {
         int rechecks = 1000; // Awake for ~5sec when Idle
-        while (SwapChain.CanPresent)
+        while (HasOutputToRender())
         {
             while (renderRequestAt <= lastRenderAt && rechecks-- > 0)
             {
-                if (!canIdle || !SwapChain.CanPresent)
+                if (!canIdle || !HasOutputToRender())
                     { rechecks = 0; break; }
 
                 Thread.Sleep(5); // might not TimeBeginPeriod1 (can drop fps or slow down cancelation)
@@ -77,19 +80,20 @@ public unsafe partial class Renderer
         lock (lockRenderLoops) // To avoid race condition*?
         {
             isIdleRunning = false;
-            if (renderRequestAt > lastRenderAt && canIdle && SwapChain.CanPresent)
+            if (renderRequestAt > lastRenderAt && canIdle && HasOutputToRender())
                 RenderRequest();
         }
     }
-    bool RenderIdle()
+    bool RenderIdle(bool duringPlayback = false)
     {
         try
         {
             lastRenderAt = DateTime.UtcNow.Ticks;
 
-            if (!SwapChain.CanPresent)
+            if (!HasOutputToRender())
                 return true;
 
+            bool presentPrimary = false, drewPrimary = false;
             lock (lockRenderLoops)
             {
                 bool needsClear = true;
@@ -98,38 +102,41 @@ public unsafe partial class Renderer
                     D3ProcessRequests();
 
                     if (VideoProcessor != VideoProcessors.D3D11)
-                        return RenderIdle();
+                        return RenderIdle(duringPlayback);
 
-                    if (!d3CanPresent)
-                        return true;
-
-                    if (Frames.RendererFrame != null)
-                        { D3Render(Frames.RendererFrame, false); needsClear = false; }
+                    presentPrimary = SwapChain.CanPresent && d3CanPresent;
+                    if (presentPrimary && Frames.RendererFrame != null)
+                        { D3Render(Frames.RendererFrame, lastOutputField); needsClear = false; }
                 }
                 else
                 {
                     FLProcessRequests();
 
                     if (VideoProcessor == VideoProcessors.D3D11)
-                        return RenderIdle();
+                        return RenderIdle(duringPlayback);
 
                 
-                    if (Frames.RendererFrame != null)
+                    presentPrimary = SwapChain.CanPresent;
+                    if (presentPrimary && Frames.RendererFrame != null)
                         { FLRender(Frames.RendererFrame); needsClear = false; }
                 }
 
-                if (needsClear)
+                drewPrimary = !needsClear;
+                if (presentPrimary && needsClear)
                 {
                     if (!Config.Video.ClearScreen)
-                        return true;
-
-                    //SubsDispose();
-                    context.OMSetRenderTargets(SwapChain.BackBufferRtv);
-                    context.ClearRenderTargetView(SwapChain.BackBufferRtv, ucfg.flBackColor);
+                        presentPrimary = false;
+                    else
+                    {
+                        context.OMSetRenderTargets(SwapChain.BackBufferRtv);
+                        context.ClearRenderTargetView(SwapChain.BackBufferRtv, ucfg.flBackColor);
+                    }
                 }
             }
 
-            SwapChain.Present(1, PresentFlags.None);
+            if (presentPrimary)
+                SwapChain.Present(1, PresentFlags.None);
+            PresentSecondaryOutputs(lastOutputField, drewPrimary, duringPlayback);
 
             return true;
         }
@@ -154,17 +161,18 @@ public unsafe partial class Renderer
         if (lastRenderAt >= renderRequestAt)
             return false;
 
-        RenderIdle();
+        RenderIdle(duringPlayback: true);
 
         return true;
     }
-    internal bool RenderPlay(VideoFrame frame, bool secondField)
+    internal bool RenderPlay(VideoFrame frame, bool secondField, bool uncached = false)
     {
         try
         {
             lastRenderAt = DateTime.UtcNow.Ticks;
 
-            if (!SwapChain.CanPresent)
+            primaryDrewFrame = false;
+            if (!HasOutputToRender())
             {
                 if (Config.Playback.SnapshotAlways)
                     lock (lockRenderLoops)
@@ -174,8 +182,11 @@ public unsafe partial class Renderer
                         else
                             FLProcessRequests();
 
-                        Frames.SetRendererFrame(frame);
+                        Frames.SetRendererFrame(frame, uncached);
+                        lastOutputField = secondField;
                     }
+                else if (uncached)
+                    frame.Dispose();
 
                 return true;
             }
@@ -187,24 +198,35 @@ public unsafe partial class Renderer
                     D3ProcessRequests();
 
                     if (VideoProcessor != VideoProcessors.D3D11)
-                        return RenderPlay(frame, secondField);
+                        return RenderPlay(frame, secondField, uncached);
 
-                    if (!d3CanPresent)
+                    if (SwapChain.CanPresent && d3CanPresent)
+                    {
+                        D3Render(frame, secondField);
+                        primaryDrewFrame = true;
+                    }
+                    else if (!HasSecondaryOutput())
+                    {
+                        if (uncached) frame.Dispose();
                         return true;
-
-                    D3Render(frame, secondField);
+                    }
                 }
                 else
                 {
                     FLProcessRequests();
 
                     if (VideoProcessor == VideoProcessors.D3D11)
-                        return RenderPlay(frame, secondField);
+                        return RenderPlay(frame, secondField, uncached);
 
-                    FLRender(frame);
+                    if (SwapChain.CanPresent)
+                    {
+                        FLRender(frame);
+                        primaryDrewFrame = true;
+                    }
                 }
 
-                Frames.SetRendererFrame(frame);
+                Frames.SetRendererFrame(frame, uncached);
+                lastOutputField = secondField;
             }
 
             return true;
@@ -228,8 +250,9 @@ public unsafe partial class Renderer
     {
         try
         {
-            if (SwapChain.CanPresent) // TODO: dont present if we didnt render (or d3d11 check can present too)
+            if (SwapChain.CanPresent && primaryDrewFrame)
                 SwapChain.Present().CheckError();
+            PresentSecondaryOutputs(lastOutputField, primaryDrewFrame, duringPlayback: true);
 
             return true;
         }
@@ -253,26 +276,42 @@ public unsafe partial class Renderer
         }
     }
 
+    internal void FlushReleasedFrames()
+    {
+        lock (lockDevice)
+            // Handle deferred releases without presentation and work around memory growth on Intel (#704).
+            if (!Disposed && (!HasOutputToRender() || GPUAdapter?.Vendor == GPUVendor.Intel))
+                context?.Flush();
+    }
+
     public void ClearScreen(bool force = false, bool rendererFrame = true)
     {
         if (force)
         {
             lock (lockDevice)
             {
-                if (SwapChain.Disposed)
-                    return;
-
                 lock (lockRenderLoops)
                 {
                     if (rendererFrame)
+                    {
                         Frames.SetRendererFrame(null);
+                        lastOutputField = false;
+                    }
+                    if (SwapChain.Disposed && !HasSecondaryOutput())
+                        return;
                     SubsDispose();
-                    context.OMSetRenderTargets(SwapChain.BackBufferRtv);
-                    context.ClearRenderTargetView(SwapChain.BackBufferRtv, ucfg.flBackColor);
+                    if (!SwapChain.Disposed)
+                    {
+                        context.OMSetRenderTargets(SwapChain.BackBufferRtv);
+                        context.ClearRenderTargetView(SwapChain.BackBufferRtv, ucfg.flBackColor);
+                    }
                 }
 
-                SwapChain.Present(1, PresentFlags.None);
+                if (!SwapChain.Disposed)
+                    SwapChain.Present(1, PresentFlags.None);
             }
+            if (rendererFrame && outputCount != 0)
+                RenderRequest();
         }
         else if (Config.Video.ClearScreen)
             RenderRequest(null, true);

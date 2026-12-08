@@ -11,6 +11,13 @@ Texture2D		Texture3		: register(t2);
 Texture2D		Texture4		: register(t3);
 SamplerState    Sampler         : register(s0);
 
+struct PSInput
+{
+    float4 Position : SV_POSITION;
+    float2 Texture  : TEXCOORD0;
+    float2 ViewTexture : TEXCOORD1;
+};
+
 struct ConfigData
 {
     int coefsIndex;
@@ -21,12 +28,34 @@ struct ConfigData
     float saturation;
 
     float uvOffset;
+    float2 chromaOffset;
+    float2 chromaScale;
+    float2 chromaMin;
+    float2 chromaMax;
+    float2 chromaTexel;
+    float4 chromaField;
+    float4 packScale;
+    float4 videoBounds;
+    float4 scale;
+    float4 chromaViewBounds;
+    float2 videoTexel;
+    int cubicUpscaling;
 };
 
 cbuffer Config : register(b0)
 {
     ConfigData Config;
 };
+
+inline float2 ChromaUV(float2 uv)
+{
+    float2 pos = uv * Config.chromaScale + Config.chromaOffset;
+#if defined(dPanoWrap) && !defined(dHDRDetect)
+    return float2(pos.x, clamp(pos.y, Config.chromaMin.y, Config.chromaMax.y));
+#else
+    return clamp(pos, Config.chromaMin, Config.chromaMax);
+#endif
+}
 
 #if defined(dYUVLimited)
 static const float3x3 coefs[3] =
@@ -188,92 +217,28 @@ inline float3 ApplyICC(float3 c)
 }
 #endif
 
-// PANORAMIC (360)
+"u8;
 
-#if defined(dPano360)
-struct PanoData
+    static ReadOnlySpan<byte> PS_SAMPLE => @"
+inline float4 ReadVideo(PSInput input)
 {
-    float4 panoParams;   // yaw degrees, pitch degrees, zoom, fov degrees
-    float  aspectRatio;
-    float3 padding;
-    float4 sourceRegion;
-};
+    float4 color;
 
-cbuffer PanoConfig : register(b3)
-{
-    PanoData Pano;
-};
-
-inline float3 PanoRotateXY(float3 p, float2 angle)
-{
-    float2 c = cos(angle);
-    float2 s = sin(angle);
-    p = float3(p.x, c.x * p.y + s.x * p.z, -s.x * p.y + c.x * p.z);
-    return float3(c.y * p.x + s.y * p.z, p.y, -s.y * p.x + c.y * p.z);
-}
-
-inline float2 PanoProject(float2 uv)
-{
-    const float PI_PANO      = 3.1415926535897932384626433832795;
-    const float DEG2RAD_PANO = 0.01745329251994329576923690768489;
-
-    float2 sampleUV = uv - 0.5;
-    float hfovRad = Pano.panoParams.w * DEG2RAD_PANO;
-    float vfovRad = 2.0 * atan(tan(hfovRad * 0.5) / Pano.aspectRatio);
-    float3 camDir = normalize(float3(
-        -sampleUV.x * tan(hfovRad * 0.5),
-         sampleUV.y * tan(vfovRad * 0.5),
-         Pano.panoParams.z));
-
-    float3 camRot = float3(
-        Pano.panoParams.x * DEG2RAD_PANO,
-        Pano.panoParams.y * DEG2RAD_PANO, 0.0);
-
-    float3 rd = normalize(PanoRotateXY(camDir, camRot.yx));
-
-    return float2(atan2(rd.z, rd.x) + PI_PANO, acos(clamp(-rd.y, -1.0, 1.0))) / float2(2.0 * PI_PANO, PI_PANO);
-}
-
-#if defined(dPanoWrap) && !defined(dHDRDetect)
-// Bilinear longitude sampling wraps within the valid source region, including padded textures.
-inline float4 PanoSample(Texture2D tex, float2 uv)
-{
-    uint width, height;
-    tex.GetDimensions(width, height);
-    float2 dimensions = float2(width, height);
-    // Tolerate rounding of normalized integer crop boundaries.
-    float2 first = ceil(Pano.sourceRegion.xy * dimensions - 0.01);
-    float2 end = floor(Pano.sourceRegion.zw * dimensions + 0.01);
-    float2 size = max(end - first, float2(1.0, 1.0));
-    float x = (uv.x * width - first.x) - 0.5;
-    float left = floor(x);
-    float blend = frac(x);
-    float x0 = first.x + (left - floor(left / size.x) * size.x) + 0.5;
-    float x1 = first.x + ((left + 1.0) - floor((left + 1.0) / size.x) * size.x) + 0.5;
-    float y = clamp(uv.y * height, first.y + 0.5, first.y + size.y - 0.5) / height;
-    return lerp(tex.SampleLevel(Sampler, float2(x0 / width, y), 0),
-                tex.SampleLevel(Sampler, float2(x1 / width, y), 0), blend);
-}
-#endif
+#if defined(dPanoWrap) || defined(dHDRDetect)
+    float2 videoUV = input.Texture;
+#else
+    float2 videoUV = clamp(input.Texture, Config.videoBounds.xy, Config.videoBounds.zw);
 #endif
 
 "u8;
 
     static ReadOnlySpan<byte> PS_MAIN => @"
-struct PSInput
-{
-    float4 Position : SV_POSITION;
-    float2 Texture  : TEXCOORD0;
-    float2 ViewTexture : TEXCOORD1;
-};
+    return color;
+}
 
 float4 main(PSInput input) : SV_TARGET
 {
-    float4 color;
-
-#if defined(dPano360) && !defined(dHDRDetect)
-    input.Texture = lerp(Pano.sourceRegion.xy, Pano.sourceRegion.zw, PanoProject(input.ViewTexture));
-#endif
-
 "u8;
+
+    static ReadOnlySpan<byte> PS_READ_VIDEO => "    float4 color = ReadVideo(input);\n"u8;
 }

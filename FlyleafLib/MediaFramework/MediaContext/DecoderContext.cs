@@ -192,12 +192,15 @@ public unsafe partial class DecoderContext : PluginHandler
     }
 
     public void Initialize()
+        => Initialize(reuseRenderer: true);
+
+    internal void Initialize(bool reuseRenderer)
     {
         VideoDecoder.Renderer?.ClearScreen();
         RequiresResync = false;
 
         OnInitializing();
-        Stop();
+        Stop(reuseRenderer);
         OnInitialized();
     }
     public void InitializeSwitch()
@@ -492,7 +495,11 @@ public unsafe partial class DecoderContext : PluginHandler
         }
     }
     public void Stop()
+        => Stop(reuseRenderer: true);
+
+    private void Stop(bool reuseRenderer)
     {
+        bool hadVideo = !VideoDecoder.Disposed;
         Interrupt = true;
 
         VideoDecoder.Dispose();
@@ -503,6 +510,9 @@ public unsafe partial class DecoderContext : PluginHandler
         SubtitlesDemuxer.Dispose();
         DataDemuxer.Dispose();
         VideoDemuxer.Dispose();
+
+        if (hadVideo && reuseRenderer && !shouldDispose)
+            VideoDecoder.Renderer?.FlushReleasedFrames();
 
         Interrupt = false;
     }
